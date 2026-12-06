@@ -454,6 +454,9 @@ static void launch_player(struct ui_state *st, const char *filepath) {
         g_quit = 1;
         return;
     }
+    /* Present twice so VO immediately flips away from the player's last frame */
+    ui_draw_browser(&g_osd, st);
+    osd_present(&g_osd);
     reset_input_state();
 }
 
@@ -479,6 +482,11 @@ static void refresh_nfs_status(struct ui_state *st) {
 }
 
 static void load_dir(struct ui_state *st, const char *dir, const char *select_name) {
+    if (st->cwd[0] && g_osd.enabled > 0) {
+        ui_draw_browser(&g_osd, st);
+        ui_draw_overlay(&g_osd, "Loading Folder...", dir, 0);
+        osd_present(&g_osd);
+    }
     struct fs_list nl;
     if (fs_list_dir(dir, st->settings.sort, st->settings.show_hidden, &nl) != 0) {
         fm_log("fs_list_dir(%s) failed: %s", dir, strerror(errno));

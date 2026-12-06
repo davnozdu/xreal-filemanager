@@ -103,7 +103,6 @@ static int cmp_entries(const void *pa, const void *pb) {
     const struct fs_entry *a = pa;
     const struct fs_entry *b = pb;
     if (a->is_parent != b->is_parent) return a->is_parent ? -1 : 1;
-    if (a->is_dir != b->is_dir) return a->is_dir ? -1 : 1;
 
     int r = 0;
     switch (g_sort_mode) {
@@ -156,7 +155,7 @@ int fs_list_dir(const char *dir, enum sort_mode sort, int show_hidden, struct fs
         else snprintf(e.path, sizeof(e.path), "%s/%s", dir, de->d_name);
 
         struct stat st;
-        if (stat(e.path, &st) == 0) {
+        if (lstat(e.path, &st) == 0) {
             e.is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
             e.size = (int64_t)st.st_size;
             e.mtime = st.st_mtime;

@@ -63,19 +63,21 @@ static void test_fs_sort_and_copy_move(const char *tmp) {
     write_dummy(f1, "a", 1000000);
     write_dummy(f2, "bbbbbb", 3000000);
     write_dummy(f3, "ccc", 2000000);
+    struct utimbuf ut_sub = {.actime = 2500000, .modtime = 2500000};
+    utime(sub, &ut_sub);
 
-    /* Default sort: newest first, dirs before files */
+    /* Default sort: newest first, mixed folders and files (".." stays at top) */
     struct fm_settings s;
     fm_settings_default(&s);
     assert(s.sort == SORT_DATE_DESC);
 
     struct fs_list list;
     assert(fs_list_dir(dir, s.sort, 0, &list) == 0);
-    /* Expect: "..", "subdir", "new.txt", "mid.txt", "old.txt" */
+    /* Expect: "..", "new.txt" (3M), "subdir" (2.5M), "mid.txt" (2M), "old.txt" (1M) */
     assert(list.count == 5);
     assert(strcmp(list.items[0].name, "..") == 0);
-    assert(strcmp(list.items[1].name, "subdir") == 0);
-    assert(strcmp(list.items[2].name, "new.txt") == 0);
+    assert(strcmp(list.items[1].name, "new.txt") == 0);
+    assert(strcmp(list.items[2].name, "subdir") == 0);
     assert(strcmp(list.items[3].name, "mid.txt") == 0);
     assert(strcmp(list.items[4].name, "old.txt") == 0);
     fs_list_free(&list);
