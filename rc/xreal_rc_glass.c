@@ -1,8 +1,16 @@
 /* xreal_rc_glass: receives UDP remote key events from the phone and injects
  * them straight into /dev/input/event0 on XREAL One Pro glasses via evdev_write.
- * Works across ALL glasses apps (launcher, filemanager, player, plex, keyboard). */
+ * Works across ALL glasses apps (launcher, filemanager, player, plex, youtube, iptv).
+ *
+ * Features:
+ *   - Standard buttons: UP (+), DOWN (-), MODE (X), ALT
+ *   - 1-click macros: 2x ALT (context menu), 4x X (launcher menu)
+ *   - Player-aware Left/Right: when xreal_miniplay is running, injects X + (+/-)
+ *     to seek forward/backward by seek_step; otherwise navigates UP/DOWN.
+ *   - Live seek_step update (10s / 30s / 60s) in /usrdata/xreal_miniplay.conf. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -16,16 +24,20 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define RC_PORT  8769
-#define RC_MAGIC 0x58524331u /* "XRC1" */
+#define RC_PORT          8769
+#define RC_MAGIC         0x58524331u /* "XRC1" */
+#define PLAYER_CONF_PATH "/usrdata/xreal_miniplay.conf"
 
 enum {
-    GLASS_KEY_UP   = 103,
-    GLASS_KEY_DOWN = 108,
-    GLASS_KEY_MODE = 373,
-    GLASS_KEY_ALT  = 431,
+    GLASS_KEY_UP    = 103,
+    GLASS_KEY_DOWN  = 108,
+    GLASS_KEY_MODE  = 373,
+    GLASS_KEY_ALT   = 431,
     RC_MACRO_2X_ALT = 0xFF01,
     RC_MACRO_4X_X   = 0xFF02,
+    RC_MACRO_SEEK_FWD  = 0xFF03,
+    RC_MACRO_SEEK_BACK = 0xFF04,
+    RC_CMD_SET_SEEK_STEP = 0xFF10,
 };
 
 struct rc_packet {
@@ -58,6 +70,68 @@ static void tap_key(int fd, uint16_t code, int count) {
         inject_key(fd, code, 0);
         if (i + 1 < count) usleep(85000);
     }
+}
+
+static int is_player_running(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *e;
+    int found = 0;
+    while (!found && (e = readdir(d))) {
+        int pid = atoi(e->d_name);
+        if (pid <= 0) continue;
+        char path[64], comm[64] = "";
+        snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof(comm), f) && !strncmp(comm, "xreal_miniplay", 14)) found = 1;
+        fclose(f);
+    }
+    closedir(d);
+    return found;
+}
+
+static void update_player_seek_step(int sec) {
+    if (sec < 1 || sec > 1200) return;
+    char lines[64][128];
+    int n = 0;
+    int replaced = 0;
+
+    FILE *f = fopen(PLAYER_CONF_PATH, "r");
+    if (f) {
+        while (n < 63 && fgets(lines[n], sizeof(lines[n]), f)) {
+            if (!strncmp(lines[n], "seek_step=", 10)) {
+                snprintf(lines[n], sizeof(lines[n]), "seek_step=%d\n", sec);
+                replaced = 1;
+            }
+            n++;
+        }
+        fclose(f);
+    }
+    if (!replaced && n < 64) {
+        snprintf(lines[n++], sizeof(lines[0]), "seek_step=%d\n", sec);
+    }
+
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", PLAYER_CONF_PATH);
+    FILE *out = fopen(tmp, "w");
+    if (!out) return;
+    for (int i = 0; i < n; i++) fputs(lines[i], out);
+    fflush(out);
+    fsync(fileno(out));
+    fclose(out);
+    rename(tmp, PLAYER_CONF_PATH);
+}
+
+static void player_seek_combo(int fd, int forward) {
+    /* xreal_miniplay: holding X + tapping "+" or "-" seeks by seek_step seconds */
+    inject_key(fd, GLASS_KEY_MODE, 1);
+    usleep(35000);
+    inject_key(fd, forward ? GLASS_KEY_UP : GLASS_KEY_DOWN, 1);
+    usleep(35000);
+    inject_key(fd, forward ? GLASS_KEY_UP : GLASS_KEY_DOWN, 0);
+    usleep(35000);
+    inject_key(fd, GLASS_KEY_MODE, 0);
 }
 
 int main(int argc, char **argv) {
@@ -106,6 +180,20 @@ int main(int argc, char **argv) {
             if (val == 1) tap_key(efd, GLASS_KEY_ALT, 2);
         } else if (code == RC_MACRO_4X_X) {
             if (val == 1) tap_key(efd, GLASS_KEY_MODE, 4);
+        } else if (code == RC_MACRO_SEEK_FWD) {
+            if (is_player_running()) {
+                if (val == 1 || val == 2) player_seek_combo(efd, 1);
+            } else if (val <= 2) {
+                inject_key(efd, GLASS_KEY_DOWN, (int32_t)val);
+            }
+        } else if (code == RC_MACRO_SEEK_BACK) {
+            if (is_player_running()) {
+                if (val == 1 || val == 2) player_seek_combo(efd, 0);
+            } else if (val <= 2) {
+                inject_key(efd, GLASS_KEY_UP, (int32_t)val);
+            }
+        } else if (code == RC_CMD_SET_SEEK_STEP) {
+            update_player_seek_step((int)val);
         } else if (code == GLASS_KEY_UP || code == GLASS_KEY_DOWN ||
                    code == GLASS_KEY_MODE || code == GLASS_KEY_ALT) {
             if (val <= 2) inject_key(efd, code, (int32_t)val);
