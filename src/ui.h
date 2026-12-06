@@ -52,6 +52,8 @@ void ui_draw_context_menu(struct osd *d, const struct ui_state *st,
 void ui_draw_confirm(struct osd *d, const struct ui_state *st,
                      const char *title, const char *detail, int yes_selected);
 void ui_draw_settings(struct osd *d, const struct ui_state *st, int cursor);
+void ui_draw_picker(struct osd *d, const char *title, const char *subtitle,
+                    const char *const *items, int count, int cursor, int scroll);
 void ui_draw_overlay(struct osd *d, const char *title, const char *subtitle, int is_error);
 
 /* Marquee helpers for long filenames on the selected row */

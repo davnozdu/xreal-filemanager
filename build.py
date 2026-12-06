@@ -23,10 +23,12 @@ APP_SOURCES = [
     SRC / 'fs.c',
     SRC / 'nfs.c',
     SRC / 'smb_fuse.c',
+    SRC / 'discover.c',
     SRC / 'pos.c',
     SRC / 'probe.c',
     SRC / 'osd.c',
     SRC / 'keys.c',
+    SRC / 'kbd.c',
 ]
 
 SMB2_SOURCES = [

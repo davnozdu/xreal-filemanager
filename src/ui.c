@@ -364,36 +364,37 @@ void ui_draw_settings(struct osd *d, const struct ui_state *st, int cursor) {
     osd_box(d, MARGIN_X + CONTENT_W / 2 - 220, 52, 440, 38, FAR_SEL);
     osd_text(d, MARGIN_X + CONTENT_W / 2 - 196, 56, " FILE MANAGER SETTINGS ", 2, 26);
 
-    char item0[96], item1[96], item2[96], item3[96], item4[96];
+    char item0[96], item1[96], item2[96], item3[96], item6[96];
     snprintf(item0, sizeof(item0), "Default Sort: %s", sort_mode_label(st->settings.sort));
     snprintf(item1, sizeof(item1), "Remember Playback Position (80 files): %s",
              st->settings.remember_pos ? "ON" : "OFF");
     snprintf(item2, sizeof(item2), "Show Hidden Files: %s", st->settings.show_hidden ? "Yes" : "No");
     snprintf(item3, sizeof(item3), "%s", st->nfs_mounted ? "Unmount Network Volume" : "Mount Network Volume");
-    snprintf(item4, sizeof(item4), "Go to Network Share (%s)", st->nfs_cfg.mountpoint);
+    snprintf(item6, sizeof(item6), "Go to Network Share (%s)", st->nfs_cfg.mountpoint);
 
-    const char *labels[7] = {
+    const char *labels[8] = {
         item0,
         item1,
         item2,
         item3,
-        item4,
-        "Go to Local Folder (/media_data)",
+        "Scan Network (Find SMB / NFS Shares)",
+        "Edit Connection (AirMouse Keyboard)",
+        item6,
         "Back to Files"
     };
 
-    int y = 120;
-    for (int i = 0; i < 7; i++) {
-        int ry = y + i * 68;
+    int y = 108;
+    for (int i = 0; i < 8; i++) {
+        int ry = y + i * 62;
         int is_sel = (i == cursor);
         if (is_sel) {
-            osd_box(d, MARGIN_X + 26, ry, CONTENT_W - 52, 56, FAR_SEL);
-            draw_rect_border(d, MARGIN_X + 26, ry, CONTENT_W - 52, 56, FAR_SEL_BDR);
+            osd_box(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_SEL);
+            draw_rect_border(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_SEL_BDR);
         } else {
-            osd_box(d, MARGIN_X + 26, ry, CONTENT_W - 52, 56, FAR_BTN);
-            draw_rect_border(d, MARGIN_X + 26, ry, CONTENT_W - 52, 56, FAR_CYAN_DIM);
+            osd_box(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_BTN);
+            draw_rect_border(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_CYAN_DIM);
         }
-        osd_text(d, MARGIN_X + 48, ry + 12, labels[i], 2, 86);
+        osd_text(d, MARGIN_X + 48, ry + 10, labels[i], 2, 86);
     }
 
     /* Network Share Info Box */
@@ -434,6 +435,48 @@ void ui_draw_settings(struct osd *d, const struct ui_state *st, int cursor) {
     draw_rect_border(d, MARGIN_X, FOOTER_Y, CONTENT_W, FOOTER_H, FAR_CYAN_DIM);
     osd_text(d, MARGIN_X + 24, FOOTER_Y + 18,
              "[+/-] Select   [X] Apply / Mount   [ALT] Back to Files", 2, 92);
+}
+
+void ui_draw_picker(struct osd *d, const char *title, const char *subtitle,
+                    const char *const *items, int count, int cursor, int scroll) {
+    osd_box(d, 0, 0, OSD_WIDTH, OSD_HEIGHT, FAR_BG);
+    osd_box(d, MARGIN_X, 54, CONTENT_W, 876, FAR_PANEL);
+    draw_far_double_frame(d, MARGIN_X, 54, CONTENT_W, 876);
+
+    int tw = (title ? utf8_char_count(title) : 6) * 16 + 48;
+    if (tw > CONTENT_W - 80) tw = CONTENT_W - 80;
+    int tx = MARGIN_X + (CONTENT_W - tw) / 2;
+    osd_box(d, tx, 52, tw, 38, FAR_SEL);
+    osd_text(d, tx + 20, 56, title ? title : "SELECT", 2, 70);
+
+    if (subtitle && subtitle[0]) {
+        osd_text(d, MARGIN_X + 32, 106, subtitle, 2, 96);
+    }
+    osd_box(d, MARGIN_X + 14, 146, CONTENT_W - 28, 2, FAR_CYAN);
+
+    int vis = 12;
+    if (count == 0) {
+        osd_text(d, MARGIN_X + 44, 180, "< Nothing found >", 2, 40);
+    } else {
+        for (int row = 0; row < vis; row++) {
+            int idx = scroll + row;
+            if (idx >= count) break;
+            int ry = 164 + row * 60;
+            if (idx == cursor) {
+                osd_box(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_SEL);
+                draw_rect_border(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_SEL_BDR);
+            } else {
+                osd_box(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_BTN);
+                draw_rect_border(d, MARGIN_X + 26, ry, CONTENT_W - 52, 52, FAR_CYAN_DIM);
+            }
+            osd_text(d, MARGIN_X + 48, ry + 10, items[idx], 2, 92);
+        }
+    }
+
+    osd_box(d, MARGIN_X, FOOTER_Y, CONTENT_W, FOOTER_H, 0, 16, 56);
+    draw_rect_border(d, MARGIN_X, FOOTER_Y, CONTENT_W, FOOTER_H, FAR_CYAN_DIM);
+    osd_text(d, MARGIN_X + 24, FOOTER_Y + 18,
+             "[+/-] Select   [X] Confirm   [ALT] Back", 2, 92);
 }
 
 void ui_draw_overlay(struct osd *d, const char *title, const char *subtitle, int is_error) {

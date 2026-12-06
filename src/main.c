@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
+#include "discover.h"
 #include "fs.h"
+#include "kbd.h"
 #include "keys.h"
 #include "nfs.h"
 #include "osd.h"
@@ -497,11 +499,179 @@ static void load_dir(struct ui_state *st, const char *dir, const char *select_na
     clamp_scroll(st);
 }
 
+/* ------------------------------------------------------------------ Network Discovery & Connection Editor */
+
+static int run_picker(const char *title, const char *subtitle,
+                      const char *const *items, int count) {
+    int cursor = 0, scroll = 0;
+    const int vis = 12;
+    for (;;) {
+        ui_draw_picker(&g_osd, title, subtitle, items, count, cursor, scroll);
+        osd_present(&g_osd);
+        int ev = next_event(500);
+        if (ev == EV_IDLE || ev == EV_BACK) return -1;
+        if (count <= 0) continue;
+        if (ev == EV_UP) {
+            cursor = (cursor + count - 1) % count;
+            if (cursor < scroll) scroll = cursor;
+            if (cursor >= scroll + vis) scroll = cursor - vis + 1;
+        } else if (ev == EV_DOWN) {
+            cursor = (cursor + 1) % count;
+            if (cursor < scroll) scroll = cursor;
+            if (cursor >= scroll + vis) scroll = cursor - vis + 1;
+        } else if (ev == EV_OK) {
+            return cursor;
+        }
+    }
+}
+
+static void run_connection_editor(struct ui_state *st) {
+    int cursor = 0;
+    const int n = 6;
+    for (;;) {
+        char l0[128], l1[160], l2[160], l3[160], l4[160];
+        snprintf(l0, sizeof(l0), "Protocol: %s (press X to toggle SMB / NFS)",
+                 nfs_is_smb(&st->nfs_cfg) ? "SMB (SMB2/3 FUSE)" : "NFS (Kernel)");
+        snprintf(l1, sizeof(l1), "Server IP: %s", st->nfs_cfg.server[0] ? st->nfs_cfg.server : "(empty)");
+        snprintf(l2, sizeof(l2), "Share / Export: %s", st->nfs_cfg.export_path[0] ? st->nfs_cfg.export_path : "(empty)");
+        snprintf(l3, sizeof(l3), "Username: %s", st->nfs_cfg.user[0] ? st->nfs_cfg.user : "(Guest)");
+        snprintf(l4, sizeof(l4), "Password: %s", st->nfs_cfg.password[0] ? "********" : "(empty)");
+        const char *items[6] = {l0, l1, l2, l3, l4, "Save & Back"};
+
+        ui_draw_picker(&g_osd, "EDIT CONNECTION (AIRMOUSE KEYBOARD)",
+                       "Press X on any field to edit with AirMouse / button keyboard",
+                       items, n, cursor, 0);
+        osd_present(&g_osd);
+
+        int ev = next_event(500);
+        if (ev == EV_IDLE || ev == EV_BACK) {
+            nfs_save_config(g_nfs_conf, &st->nfs_cfg);
+            refresh_nfs_status(st);
+            return;
+        }
+        if (ev == EV_UP) cursor = (cursor + n - 1) % n;
+        else if (ev == EV_DOWN) cursor = (cursor + 1) % n;
+        else if (ev == EV_OK) {
+            if (cursor == 0) {
+                snprintf(st->nfs_cfg.proto, sizeof(st->nfs_cfg.proto), "%s",
+                         nfs_is_smb(&st->nfs_cfg) ? "nfs" : "smb");
+            } else if (cursor == 1) {
+                char buf[256];
+                snprintf(buf, sizeof(buf), "%s", st->nfs_cfg.server);
+                if (kbd_run(&g_osd, g_kfd, buf, sizeof(buf))) {
+                    snprintf(st->nfs_cfg.server, sizeof(st->nfs_cfg.server), "%s", buf);
+                }
+                reset_input_state();
+            } else if (cursor == 2) {
+                char buf[512];
+                snprintf(buf, sizeof(buf), "%s", st->nfs_cfg.export_path);
+                if (kbd_run(&g_osd, g_kfd, buf, sizeof(buf))) {
+                    snprintf(st->nfs_cfg.export_path, sizeof(st->nfs_cfg.export_path), "%s", buf);
+                }
+                reset_input_state();
+            } else if (cursor == 3) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "%s", st->nfs_cfg.user);
+                if (kbd_run(&g_osd, g_kfd, buf, sizeof(buf))) {
+                    snprintf(st->nfs_cfg.user, sizeof(st->nfs_cfg.user), "%s", buf);
+                }
+                reset_input_state();
+            } else if (cursor == 4) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "%s", st->nfs_cfg.password);
+                if (kbd_run(&g_osd, g_kfd, buf, sizeof(buf))) {
+                    snprintf(st->nfs_cfg.password, sizeof(st->nfs_cfg.password), "%s", buf);
+                }
+                reset_input_state();
+            } else if (cursor == 5) {
+                nfs_save_config(g_nfs_conf, &st->nfs_cfg);
+                refresh_nfs_status(st);
+                return;
+            }
+        }
+    }
+}
+
+static void run_network_scan(struct ui_state *st) {
+    ui_draw_overlay(&g_osd, "Scanning Network...", "mDNS / NetBIOS broadcast + LAN scan", 0);
+    osd_present(&g_osd);
+
+    struct net_server servers[MAX_DISCOVERED_SERVERS];
+    int scount = discover_servers(st->nfs_cfg.server, servers, MAX_DISCOVERED_SERVERS);
+    if (scount <= 0) {
+        ui_draw_overlay(&g_osd, "No Servers Found", "Check Wi-Fi/USB network or edit IP manually", 1);
+        osd_present(&g_osd);
+        next_event(2500);
+        return;
+    }
+
+    char labels[MAX_DISCOVERED_SERVERS][160];
+    const char *ptrs[MAX_DISCOVERED_SERVERS];
+    for (int i = 0; i < scount; i++) {
+        snprintf(labels[i], sizeof(labels[i]), "%-16s   [%s%s%s]",
+                 servers[i].ip,
+                 servers[i].has_smb ? "SMB" : "",
+                 (servers[i].has_smb && servers[i].has_nfs) ? " + " : "",
+                 servers[i].has_nfs ? "NFS" : "");
+        ptrs[i] = labels[i];
+    }
+
+    int pick = run_picker("DISCOVERED SERVERS", "Select a server to browse its shares", ptrs, scount);
+    if (pick < 0) return;
+
+    const struct net_server *srv = &servers[pick];
+    snprintf(st->nfs_cfg.server, sizeof(st->nfs_cfg.server), "%s", srv->ip);
+    if (srv->has_smb) {
+        snprintf(st->nfs_cfg.proto, sizeof(st->nfs_cfg.proto), "smb");
+        ui_draw_overlay(&g_osd, "Listing SMB Shares...", srv->ip, 0);
+        osd_present(&g_osd);
+
+        struct smb_share_item shares[MAX_DISCOVERED_SHARES];
+        char err[160] = "";
+        int sh_count = discover_smb_shares(&st->nfs_cfg, srv->ip, shares, MAX_DISCOVERED_SHARES,
+                                           err, sizeof(err));
+        if (sh_count > 0) {
+            char slabels[MAX_DISCOVERED_SHARES][192];
+            const char *sptrs[MAX_DISCOVERED_SHARES];
+            for (int i = 0; i < sh_count; i++) {
+                if (shares[i].remark[0]) {
+                    snprintf(slabels[i], sizeof(slabels[i]), "/%s   (%s)", shares[i].name, shares[i].remark);
+                } else {
+                    snprintf(slabels[i], sizeof(slabels[i]), "/%s", shares[i].name);
+                }
+                sptrs[i] = slabels[i];
+            }
+            int sp = run_picker("SELECT SMB SHARE", srv->ip, sptrs, sh_count);
+            if (sp >= 0) {
+                snprintf(st->nfs_cfg.export_path, sizeof(st->nfs_cfg.export_path), "/%s", shares[sp].name);
+                nfs_save_config(g_nfs_conf, &st->nfs_cfg);
+                refresh_nfs_status(st);
+                ui_draw_overlay(&g_osd, "Share Saved", st->nfs_cfg.export_path, 0);
+                osd_present(&g_osd);
+                next_event(1300);
+            }
+            return;
+        }
+        /* Share enumeration failed (e.g. auth needed): save IP and open Connection Editor */
+        nfs_save_config(g_nfs_conf, &st->nfs_cfg);
+        refresh_nfs_status(st);
+        ui_draw_overlay(&g_osd, "Server Saved", err[0] ? err : "Enter Share/User/Password in Editor", 1);
+        osd_present(&g_osd);
+        next_event(2200);
+        run_connection_editor(st);
+    } else {
+        snprintf(st->nfs_cfg.proto, sizeof(st->nfs_cfg.proto), "nfs");
+        nfs_save_config(g_nfs_conf, &st->nfs_cfg);
+        refresh_nfs_status(st);
+        run_connection_editor(st);
+    }
+}
+
 /* ------------------------------------------------------------------ Settings Screen */
 
 static void run_settings(struct ui_state *st) {
     int cursor = 0;
-    const int item_count = 7;
+    const int item_count = 8;
     refresh_nfs_status(st);
 
     for (;;) {
@@ -577,6 +747,10 @@ static void run_settings(struct ui_state *st) {
                     }
                 }
             } else if (cursor == 4) {
+                run_network_scan(st);
+            } else if (cursor == 5) {
+                run_connection_editor(st);
+            } else if (cursor == 6) {
                 refresh_nfs_status(st);
                 if (st->nfs_mounted) {
                     load_dir(st, st->nfs_cfg.mountpoint, NULL);
@@ -587,10 +761,7 @@ static void run_settings(struct ui_state *st) {
                     osd_present(&g_osd);
                     next_event(2200);
                 }
-            } else if (cursor == 5) {
-                load_dir(st, DEFAULT_START_DIR, NULL);
-                return;
-            } else if (cursor == 6) {
+            } else if (cursor == 7) {
                 return;
             }
         }

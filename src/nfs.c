@@ -105,6 +105,31 @@ int nfs_load_config(const char *conf_path, struct nfs_config *cfg, char *err, si
     return 0;
 }
 
+int nfs_save_config(const char *conf_path, const struct nfs_config *cfg) {
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", conf_path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return -1; }
+    fprintf(f, "# XREAL File Manager network share config (manual mount only)\n");
+    fprintf(f, "PROTO=%s\n", cfg->proto[0] ? cfg->proto : "smb");
+    fprintf(f, "SERVER=%s\n", cfg->server);
+    fprintf(f, "EXPORT=%s\n", cfg->export_path);
+    fprintf(f, "MOUNTPOINT=%s\n", cfg->mountpoint[0] ? cfg->mountpoint : DEFAULT_NFS_MOUNTPOINT);
+    fprintf(f, "USER=%s\n", cfg->user);
+    fprintf(f, "PASSWORD=%s\n", cfg->password);
+    fprintf(f, "DOMAIN=%s\n", cfg->domain);
+    fprintf(f, "VERSION=%s\n", cfg->version[0] ? cfg->version : "3");
+    fprintf(f, "AUTH=%s\n", cfg->auth[0] ? cfg->auth : "sys");
+    fprintf(f, "OPTIONS=%s\n", cfg->options[0] ? cfg->options : "nolock,soft,timeo=30,retrans=2,tcp");
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    chmod(tmp, 0600);
+    return rename(tmp, conf_path);
+}
+
 int nfs_is_mounted(const char *mountpoint) {
     if (!mountpoint || !mountpoint[0]) return 0;
     char target[512];

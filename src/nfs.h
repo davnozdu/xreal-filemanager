@@ -24,8 +24,9 @@ struct nfs_config {
 
 int nfs_is_smb(const struct nfs_config *cfg);
 
-/* Load NFS connection config from conf_path (separate file). Returns 0 on success. */
+/* Load / save network connection config (separate file, chmod 600). Returns 0 on success. */
 int nfs_load_config(const char *conf_path, struct nfs_config *cfg, char *err, size_t err_cap);
+int nfs_save_config(const char *conf_path, const struct nfs_config *cfg);
 
 /* Returns 1 if mountpoint is currently mounted (from /proc/mounts), 0 otherwise. */
 int nfs_is_mounted(const char *mountpoint);
