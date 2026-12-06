@@ -47,9 +47,10 @@ int fm_settings_save(const char *path, const struct fm_settings *s);
 void fs_list_free(struct fs_list *list);
 int fs_list_dir(const char *dir, enum sort_mode sort, int show_hidden, struct fs_list *out);
 
-/* Copy or move src (file or directory) into dst_dir. Returns 0 on success. */
+/* Copy, move, or delete src (file or directory). Returns 0 on success. */
 int fs_copy(const char *src, const char *dst_dir, char *err, size_t err_cap);
 int fs_move(const char *src, const char *dst_dir, char *err, size_t err_cap);
+int fs_delete(const char *path, char *err, size_t err_cap);
 
 /* Format size/date helpers for UI */
 void fs_format_size(int64_t bytes, char *buf, size_t cap);

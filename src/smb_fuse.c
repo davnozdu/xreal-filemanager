@@ -779,7 +779,7 @@ int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
     if (used > 0 && resp[0] == '0') return 0;
     if (err && err_cap) {
         if (used > 1) snprintf(err, err_cap, "%s", resp + 1);
-        else snprintf(err, err_cap, "Таймаут подключения SMB");
+        else snprintf(err, err_cap, "SMB connection timed out");
     }
     return -1;
 }
@@ -789,7 +789,7 @@ int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
 /* Host macOS stub for unit tests */
 int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
     (void)cfg;
-    if (err && err_cap) snprintf(err, err_cap, "FUSE SMB доступен только на Linux/очках");
+    if (err && err_cap) snprintf(err, err_cap, "FUSE SMB is only available on Linux/glasses");
     return -1;
 }
 #endif

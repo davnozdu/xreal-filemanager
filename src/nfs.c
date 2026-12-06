@@ -59,7 +59,7 @@ int nfs_load_config(const char *conf_path, struct nfs_config *cfg, char *err, si
 
     FILE *f = fopen(conf_path, "r");
     if (!f) {
-        if (err && err_cap) snprintf(err, err_cap, "Нет файла %s", conf_path);
+        if (err && err_cap) snprintf(err, err_cap, "Missing config %s", conf_path);
         return -1;
     }
 
@@ -98,7 +98,7 @@ int nfs_load_config(const char *conf_path, struct nfs_config *cfg, char *err, si
     while (mplen > 1 && cfg->mountpoint[mplen - 1] == '/') cfg->mountpoint[--mplen] = '\0';
 
     if (!cfg->server[0] || !cfg->export_path[0]) {
-        if (err && err_cap) snprintf(err, err_cap, "Укажите SERVER и EXPORT в %s", conf_path);
+        if (err && err_cap) snprintf(err, err_cap, "Set SERVER and EXPORT in %s", conf_path);
         return -1;
     }
     cfg->loaded = 1;
@@ -185,7 +185,7 @@ static int run_cmd_timeout(char *const argv[], int timeout_sec, char *err, size_
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
             close(pfd[0]);
-            if (err && err_cap) snprintf(err, err_cap, "Таймаут (%d с)", timeout_sec);
+            if (err && err_cap) snprintf(err, err_cap, "Timeout (%d s)", timeout_sec);
             return -1;
         }
         usleep(50000);
@@ -214,7 +214,7 @@ static int run_cmd_timeout(char *const argv[], int timeout_sec, char *err, size_
     trim_inplace(out);
     if (err && err_cap) {
         if (out[0]) snprintf(err, err_cap, "%s", out);
-        else snprintf(err, err_cap, "Ошибка команды %s (код %d)", argv[0],
+        else snprintf(err, err_cap, "Command %s failed (code %d)", argv[0],
                       WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     }
     return -1;
@@ -282,7 +282,7 @@ static int do_mount_once(const struct nfs_config *cfg, int include_sec, char *er
 
 int nfs_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
     if (!cfg || !cfg->loaded) {
-        if (err && err_cap) snprintf(err, err_cap, "Конфиг NFS не загружен");
+        if (err && err_cap) snprintf(err, err_cap, "Network config not loaded");
         return -1;
     }
     if (nfs_is_mounted(cfg->mountpoint)) {

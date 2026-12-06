@@ -13,11 +13,11 @@
 
 const char *sort_mode_label(enum sort_mode m) {
     switch (m) {
-        case SORT_DATE_DESC: return "По дате (новые)";
-        case SORT_DATE_ASC:  return "По дате (старые)";
-        case SORT_NAME_ASC:  return "По имени (А-Я)";
-        case SORT_SIZE_DESC: return "По размеру";
-        default:             return "По дате (новые)";
+        case SORT_DATE_DESC: return "Date (newest)";
+        case SORT_DATE_ASC:  return "Date (oldest)";
+        case SORT_NAME_ASC:  return "Name (A-Z)";
+        case SORT_SIZE_DESC: return "Size (largest)";
+        default:             return "Date (newest)";
     }
 }
 
@@ -198,7 +198,7 @@ static int copy_file_raw(const char *src, const char *dst, char *err, size_t err
     if (!buf) {
         close(in);
         close(out);
-        if (err && err_cap) snprintf(err, err_cap, "Нет памяти");
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory");
         return -1;
     }
 
@@ -294,11 +294,11 @@ static int build_dst_path(const char *src, const char *dst_dir, char *dst, size_
     size_t slen = strlen(src);
     if (strncmp(dst, src, slen) == 0 && (dst[slen] == '/' || dst[slen] == '\0')) {
         if (dst[slen] == '/') {
-            if (err && err_cap) snprintf(err, err_cap, "Нельзя вставить папку внутрь себя");
+            if (err && err_cap) snprintf(err, err_cap, "Cannot paste folder into itself");
             return -1;
         }
         if (!allow_rename_on_same) {
-            if (err && err_cap) snprintf(err, err_cap, "Файл уже в этой папке");
+            if (err && err_cap) snprintf(err, err_cap, "File is already in this folder");
             return -1;
         }
         /* For copy in same directory: append _copy */
@@ -323,7 +323,19 @@ int fs_move(const char *src, const char *dst_dir, char *err, size_t err_cap) {
     }
     if (copy_recursive(src, dst, err, err_cap) != 0) return -1;
     if (remove_recursive(src) != 0) {
-        if (err && err_cap) snprintf(err, err_cap, "Скопировано, но не удалён исходник");
+        if (err && err_cap) snprintf(err, err_cap, "Copied, but failed to remove source");
+        return -1;
+    }
+    return 0;
+}
+
+int fs_delete(const char *path, char *err, size_t err_cap) {
+    if (!path || !path[0] || strcmp(path, "/") == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid path");
+        return -1;
+    }
+    if (remove_recursive(path) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Delete failed: %s", strerror(errno));
         return -1;
     }
     return 0;

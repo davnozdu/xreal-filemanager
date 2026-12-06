@@ -29,9 +29,10 @@
 #define PLAYER_LOG   "/tmp/xreal_fm_player.log"
 
 enum {
-    ALT_HOLD_MS  = 550,
-    IDLE_EXIT_MS = 10 * 60 * 1000,
-    VISIBLE_ROWS = 14,
+    ALT_DOUBLE_MS = 380,
+    ALT_HOLD_MS   = 600,
+    IDLE_EXIT_MS  = 10 * 60 * 1000,
+    VISIBLE_ROWS  = 14,
 };
 
 enum input_event_id {
@@ -45,10 +46,11 @@ enum input_event_id {
 };
 
 enum ctx_action {
-    ACT_COPY = 1,
+    ACT_DELETE = 1,
+    ACT_COPY,
     ACT_CUT,
     ACT_PASTE,
-    ACT_GOTO_NFS,
+    ACT_GOTO_NET,
     ACT_SETTINGS,
     ACT_EXIT_APP,
     ACT_CLOSE_MENU,
@@ -64,7 +66,7 @@ static char g_nfs_conf[512] = DEFAULT_NFS_CONF;
 static char g_pos_file[512] = DEFAULT_POS_FILE;
 static struct pos_store g_pos;
 
-/* xreal_miniplay status record on --status-fd (matches xreal-one-pro-player) */
+/* xreal_miniplay status record on --status-fd */
 struct player_status {
     int64_t position_ms, duration_ms;
     int32_t phase, volume, width, height;
@@ -184,14 +186,17 @@ static int pending[16];
 static int pending_count = 0;
 static int64_t alt_down_at = 0;
 static int alt_hold_fired = 0;
+static int alt_taps = 0;
+static int64_t alt_deadline = 0;
 static int64_t last_key_at = 0;
 
 static void reset_input_state(void) {
     pending_count = 0;
     alt_down_at = 0;
     alt_hold_fired = 0;
+    alt_taps = 0;
+    alt_deadline = 0;
     last_key_at = now_ms();
-    /* Drain stale input events */
     struct input_event ev;
     while (g_kfd >= 0 && read(g_kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
 }
@@ -207,8 +212,16 @@ static void pump_keys(void) {
                 alt_down_at = last_key_at;
                 alt_hold_fired = 0;
             } else if (ev.value == 0) {
-                if (alt_down_at && !alt_hold_fired && pending_count < 16) {
-                    pending[pending_count++] = EV_BACK;
+                if (alt_down_at && !alt_hold_fired) {
+                    alt_taps++;
+                    if (alt_taps >= 2) {
+                        /* Double-click ALT -> Context Menu immediately */
+                        alt_taps = 0;
+                        alt_deadline = 0;
+                        if (pending_count < 16) pending[pending_count++] = EV_CTX_MENU;
+                    } else {
+                        alt_deadline = last_key_at + ALT_DOUBLE_MS;
+                    }
                 }
                 alt_down_at = 0;
                 alt_hold_fired = 0;
@@ -237,8 +250,11 @@ static int next_event(int timeout_ms) {
         pump_keys();
 
         int64_t now = now_ms();
+        /* Also keep ALT hold as an alias for Context Menu */
         if (alt_down_at && !alt_hold_fired && now - alt_down_at >= ALT_HOLD_MS) {
             alt_hold_fired = 1;
+            alt_taps = 0;
+            alt_deadline = 0;
             return EV_CTX_MENU;
         }
         if (pending_count > 0) {
@@ -246,11 +262,20 @@ static int next_event(int timeout_ms) {
             memmove(pending, pending + 1, (size_t)--pending_count * sizeof(pending[0]));
             return e;
         }
+        if (alt_taps == 1 && now >= alt_deadline && !alt_down_at) {
+            alt_taps = 0;
+            alt_deadline = 0;
+            return EV_BACK;
+        }
         if (now - last_key_at > IDLE_EXIT_MS) return EV_IDLE;
 
         int wait = (int)(until - now);
         if (alt_down_at && !alt_hold_fired) {
             int left = (int)(alt_down_at + ALT_HOLD_MS - now);
+            if (left < wait) wait = left;
+        }
+        if (alt_taps == 1 && !alt_down_at) {
+            int left = (int)(alt_deadline - now);
             if (left < wait) wait = left;
         }
         if (wait < 0) wait = 0;
@@ -273,6 +298,18 @@ static void show_notice(const struct ui_state *st, const char *title, const char
     while (now_ms() < end && !g_quit) {
         int ev = next_event(100);
         if (ev == EV_OK || ev == EV_BACK || ev == EV_UP || ev == EV_DOWN) break;
+    }
+}
+
+static int confirm_delete(const struct ui_state *st, const char *name) {
+    int yes = 0; /* default to Cancel for safety */
+    for (;;) {
+        ui_draw_confirm(&g_osd, st, "DELETE ITEM?", name, yes);
+        osd_present(&g_osd);
+        int ev = next_event(500);
+        if (ev == EV_IDLE || ev == EV_BACK) return 0;
+        if (ev == EV_UP || ev == EV_DOWN) yes = !yes;
+        else if (ev == EV_OK) return yes;
     }
 }
 
@@ -305,7 +342,7 @@ static void launch_player(struct ui_state *st, const char *filepath) {
     }
 
     ui_draw_browser(&g_osd, st);
-    ui_draw_overlay(&g_osd, "Запуск плеера...", filepath, 0);
+    ui_draw_overlay(&g_osd, "Starting Player...", filepath, 0);
     osd_present(&g_osd);
 
     stop_other_players();
@@ -373,7 +410,7 @@ static void launch_player(struct ui_state *st, const char *filepath) {
                     struct player_status s;
                     ssize_t n;
                     while ((n = read(sfd, &s, sizeof(s))) == (ssize_t)sizeof(s)) {
-                        if (s.phase < 0) continue; /* audio track info record */
+                        if (s.phase < 0) continue;
                         if (s.position_ms >= 0) pst.position_ms = s.position_ms;
                         if (s.duration_ms > 0) pst.duration_ms = s.duration_ms;
                         pst.phase = s.phase;
@@ -446,6 +483,7 @@ static void load_dir(struct ui_state *st, const char *dir, const char *select_na
     fs_list_free(&st->list);
     st->list = nl;
     snprintf(st->cwd, sizeof(st->cwd), "%s", dir);
+    st->top_focus = TOP_NONE;
     st->cursor = 0;
     st->scroll = 0;
     if (select_name && select_name[0]) {
@@ -494,48 +532,46 @@ static void run_settings(struct ui_state *st) {
                 if (!st->nfs_mounted) {
                     if (!st->nfs_cfg.loaded) {
                         ui_draw_settings(&g_osd, st, cursor);
-                        ui_draw_overlay(&g_osd, "Нет настроек NFS", st->nfs_conf_err, 1);
+                        ui_draw_overlay(&g_osd, "No Network Config", st->nfs_conf_err, 1);
                         osd_present(&g_osd);
                         next_event(2500);
                         continue;
                     }
                     ui_draw_settings(&g_osd, st, cursor);
-                    ui_draw_overlay(&g_osd, "Монтирование тома...", st->nfs_cfg.server, 0);
+                    ui_draw_overlay(&g_osd, "Mounting Volume...", st->nfs_cfg.server, 0);
                     osd_present(&g_osd);
                     if (nfs_mount(&st->nfs_cfg, err, sizeof(err)) == 0) {
                         st->nfs_mounted = nfs_is_mounted(st->nfs_cfg.mountpoint);
-                        fm_log("NFS mounted at %s", st->nfs_cfg.mountpoint);
+                        fm_log("Network volume mounted at %s", st->nfs_cfg.mountpoint);
                         ui_draw_settings(&g_osd, st, cursor);
-                        ui_draw_overlay(&g_osd, "Том смонтирован", st->nfs_cfg.mountpoint, 0);
+                        ui_draw_overlay(&g_osd, "Volume Mounted", st->nfs_cfg.mountpoint, 0);
                         osd_present(&g_osd);
-                        next_event(1600);
+                        next_event(1400);
                     } else {
-                        fm_log("NFS mount failed: %s", err);
+                        fm_log("Mount failed: %s", err);
                         ui_draw_settings(&g_osd, st, cursor);
-                        ui_draw_overlay(&g_osd, "Ошибка монтирования", err, 1);
+                        ui_draw_overlay(&g_osd, "Mount Failed", err, 1);
                         osd_present(&g_osd);
                         next_event(3500);
                     }
                 } else {
                     ui_draw_settings(&g_osd, st, cursor);
-                    ui_draw_overlay(&g_osd, "Размонтирование тома...", st->nfs_cfg.mountpoint, 0);
+                    ui_draw_overlay(&g_osd, "Unmounting Volume...", st->nfs_cfg.mountpoint, 0);
                     osd_present(&g_osd);
-                    /* Leave mountpoint before unmounting if currently inside it */
-                    size_t mplen = strlen(st->nfs_cfg.mountpoint);
-                    if (strncmp(st->cwd, st->nfs_cfg.mountpoint, mplen) == 0) {
+                    if (ui_in_network_share(st)) {
                         load_dir(st, DEFAULT_START_DIR, NULL);
                     }
                     if (nfs_umount(st->nfs_cfg.mountpoint, err, sizeof(err)) == 0) {
                         st->nfs_mounted = 0;
-                        fm_log("NFS unmounted: %s", st->nfs_cfg.mountpoint);
+                        fm_log("Network volume unmounted: %s", st->nfs_cfg.mountpoint);
                         ui_draw_settings(&g_osd, st, cursor);
-                        ui_draw_overlay(&g_osd, "Том размонтирован", st->nfs_cfg.mountpoint, 0);
+                        ui_draw_overlay(&g_osd, "Volume Unmounted", st->nfs_cfg.mountpoint, 0);
                         osd_present(&g_osd);
-                        next_event(1500);
+                        next_event(1400);
                     } else {
-                        fm_log("NFS umount failed: %s", err);
+                        fm_log("Umount failed: %s", err);
                         ui_draw_settings(&g_osd, st, cursor);
-                        ui_draw_overlay(&g_osd, "Ошибка размонтирования", err, 1);
+                        ui_draw_overlay(&g_osd, "Unmount Failed", err, 1);
                         osd_present(&g_osd);
                         next_event(3000);
                     }
@@ -547,7 +583,7 @@ static void run_settings(struct ui_state *st) {
                     return;
                 } else {
                     ui_draw_settings(&g_osd, st, cursor);
-                    ui_draw_overlay(&g_osd, "Том не смонтирован", "Сначала нажмите 'Смонтировать том'", 1);
+                    ui_draw_overlay(&g_osd, "Volume Not Mounted", "Select 'Mount Network Volume' first", 1);
                     osd_present(&g_osd);
                     next_event(2200);
                 }
@@ -564,28 +600,30 @@ static void run_settings(struct ui_state *st) {
 /* ------------------------------------------------------------------ Context Menu */
 
 static void run_context_menu(struct ui_state *st) {
-    const struct fs_entry *sel = (st->list.count > 0 && st->cursor < st->list.count)
+    const struct fs_entry *sel = (st->top_focus == TOP_NONE && st->list.count > 0 && st->cursor < st->list.count)
                                  ? &st->list.items[st->cursor] : NULL;
-    int can_clip = sel && !sel->is_parent;
+    int can_act = sel && !sel->is_parent;
 
     struct ctx_menu_item items[8];
     int n = 0;
-    if (can_clip) {
-        items[n++] = (struct ctx_menu_item){ACT_COPY, "Копировать"};
-        items[n++] = (struct ctx_menu_item){ACT_CUT,  "Вырезать"};
+    if (can_act) {
+        items[n++] = (struct ctx_menu_item){ACT_DELETE, "Delete"};
+        items[n++] = (struct ctx_menu_item){ACT_COPY,   "Copy"};
+        items[n++] = (struct ctx_menu_item){ACT_CUT,    "Cut"};
     }
     if (st->clip.mode != CLIP_NONE) {
-        items[n++] = (struct ctx_menu_item){ACT_PASTE, "Вставить сюда"};
+        items[n++] = (struct ctx_menu_item){ACT_PASTE, "Paste here"};
     }
     if (st->nfs_mounted) {
-        items[n++] = (struct ctx_menu_item){ACT_GOTO_NFS, "Перейти в том NFS"};
+        items[n++] = (struct ctx_menu_item){ACT_GOTO_NET,
+            ui_in_network_share(st) ? "Go to Local Folder" : "Go to Network Share"};
     }
-    items[n++] = (struct ctx_menu_item){ACT_SETTINGS,   "Настройки"};
-    items[n++] = (struct ctx_menu_item){ACT_EXIT_APP,   "Выход из менеджера"};
-    items[n++] = (struct ctx_menu_item){ACT_CLOSE_MENU, "Закрыть"};
+    items[n++] = (struct ctx_menu_item){ACT_SETTINGS,   "Settings"};
+    items[n++] = (struct ctx_menu_item){ACT_EXIT_APP,   "Exit File Manager"};
+    items[n++] = (struct ctx_menu_item){ACT_CLOSE_MENU, "Close"};
 
     int cursor = 0;
-    const char *subj = can_clip ? sel->name : st->cwd;
+    const char *subj = can_act ? sel->name : st->cwd;
 
     for (;;) {
         ui_draw_context_menu(&g_osd, st, items, n, cursor, subj);
@@ -602,23 +640,44 @@ static void run_context_menu(struct ui_state *st) {
             int act = items[cursor].id;
             if (act == ACT_CLOSE_MENU) {
                 return;
-            } else if (act == ACT_COPY && can_clip) {
+            } else if (act == ACT_DELETE && can_act) {
+                char target_path[1024], target_name[256];
+                snprintf(target_path, sizeof(target_path), "%s", sel->path);
+                snprintf(target_name, sizeof(target_name), "%s", sel->name);
+                if (confirm_delete(st, target_name)) {
+                    char err[256] = "";
+                    ui_draw_browser(&g_osd, st);
+                    ui_draw_overlay(&g_osd, "Deleting...", target_name, 0);
+                    osd_present(&g_osd);
+                    if (fs_delete(target_path, err, sizeof(err)) == 0) {
+                        int old_cur = st->cursor;
+                        load_dir(st, st->cwd, NULL);
+                        if (old_cur >= st->list.count) old_cur = st->list.count - 1;
+                        if (old_cur >= 0) st->cursor = old_cur;
+                        clamp_scroll(st);
+                        show_notice(st, "Deleted", target_name, 0, 1200);
+                    } else {
+                        show_notice(st, "Delete Failed", err, 1, 3000);
+                    }
+                }
+                return;
+            } else if (act == ACT_COPY && can_act) {
                 st->clip.mode = CLIP_COPY;
                 snprintf(st->clip.path, sizeof(st->clip.path), "%s", sel->path);
                 snprintf(st->clip.name, sizeof(st->clip.name), "%s", sel->name);
-                show_notice(st, "Скопировано в буфер", sel->name, 0, 1200);
+                show_notice(st, "Copied to Clipboard", sel->name, 0, 1100);
                 return;
-            } else if (act == ACT_CUT && can_clip) {
+            } else if (act == ACT_CUT && can_act) {
                 st->clip.mode = CLIP_CUT;
                 snprintf(st->clip.path, sizeof(st->clip.path), "%s", sel->path);
                 snprintf(st->clip.name, sizeof(st->clip.name), "%s", sel->name);
-                show_notice(st, "Вырезано в буфер", sel->name, 0, 1200);
+                show_notice(st, "Cut to Clipboard", sel->name, 0, 1100);
                 return;
             } else if (act == ACT_PASTE && st->clip.mode != CLIP_NONE) {
                 char err[256] = "";
                 ui_draw_browser(&g_osd, st);
                 ui_draw_overlay(&g_osd,
-                                st->clip.mode == CLIP_COPY ? "Копирование..." : "Перемещение...",
+                                st->clip.mode == CLIP_COPY ? "Copying..." : "Moving...",
                                 st->clip.name, 0);
                 osd_present(&g_osd);
                 int rc = (st->clip.mode == CLIP_COPY)
@@ -629,13 +688,14 @@ static void run_context_menu(struct ui_state *st) {
                     snprintf(done_name, sizeof(done_name), "%s", st->clip.name);
                     if (st->clip.mode == CLIP_CUT) st->clip.mode = CLIP_NONE;
                     load_dir(st, st->cwd, done_name);
-                    show_notice(st, "Готово", done_name, 0, 1200);
+                    show_notice(st, "Done", done_name, 0, 1100);
                 } else {
-                    show_notice(st, "Ошибка операции", err, 1, 3000);
+                    show_notice(st, "Operation Failed", err, 1, 3000);
                 }
                 return;
-            } else if (act == ACT_GOTO_NFS && st->nfs_mounted) {
-                load_dir(st, st->nfs_cfg.mountpoint, NULL);
+            } else if (act == ACT_GOTO_NET && st->nfs_mounted) {
+                if (ui_in_network_share(st)) load_dir(st, DEFAULT_START_DIR, NULL);
+                else load_dir(st, st->nfs_cfg.mountpoint, NULL);
                 return;
             } else if (act == ACT_SETTINGS) {
                 run_settings(st);
@@ -678,10 +738,11 @@ int main(int argc, char **argv) {
 
     struct ui_state st;
     memset(&st, 0, sizeof(st));
+    st.top_focus = TOP_NONE;
     fm_settings_load(g_fm_conf, &st.settings);
     pos_load(g_pos_file, &g_pos);
 
-    /* Never auto-mount NFS: only read config & check whether already mounted. */
+    /* Never auto-mount: only read config & check whether already mounted. */
     refresh_nfs_status(&st);
 
     struct stat dst;
@@ -690,7 +751,7 @@ int main(int argc, char **argv) {
     load_dir(&st, start, NULL);
     reset_input_state();
 
-    fm_log("started in %s (sort=%d, nfs_mounted=%d)", st.cwd, (int)st.settings.sort, st.nfs_mounted);
+    fm_log("started in %s (sort=%d, mounted=%d)", st.cwd, (int)st.settings.sort, st.nfs_mounted);
 
     int64_t marquee_start = now_ms();
     int dirty = 1;
@@ -713,14 +774,49 @@ int main(int argc, char **argv) {
         if (ev == EV_NONE) continue;
 
         dirty = 1;
-        if (ev == EV_UP && st.list.count > 0) {
-            st.cursor = (st.cursor + st.list.count - 1) % st.list.count;
-            clamp_scroll(&st);
+        if (ev == EV_UP) {
+            if (st.top_focus == TOP_NONE) {
+                if (st.cursor > 0) {
+                    st.cursor--;
+                    clamp_scroll(&st);
+                } else {
+                    /* Move focus up into the FAR top bar */
+                    st.top_focus = TOP_SETTINGS;
+                }
+            } else if (st.top_focus == TOP_SETTINGS) {
+                st.top_focus = TOP_NETWORK;
+            } else {
+                /* Wrap to bottom of file list */
+                if (st.list.count > 0) {
+                    st.top_focus = TOP_NONE;
+                    st.cursor = st.list.count - 1;
+                    clamp_scroll(&st);
+                } else {
+                    st.top_focus = TOP_SETTINGS;
+                }
+            }
             st.marquee_offset = 0;
             marquee_start = now_ms();
-        } else if (ev == EV_DOWN && st.list.count > 0) {
-            st.cursor = (st.cursor + 1) % st.list.count;
-            clamp_scroll(&st);
+        } else if (ev == EV_DOWN) {
+            if (st.top_focus == TOP_NETWORK) {
+                st.top_focus = TOP_SETTINGS;
+            } else if (st.top_focus == TOP_SETTINGS) {
+                if (st.list.count > 0) {
+                    st.top_focus = TOP_NONE;
+                    st.cursor = 0;
+                    clamp_scroll(&st);
+                } else {
+                    st.top_focus = TOP_NETWORK;
+                }
+            } else {
+                if (st.cursor + 1 < st.list.count) {
+                    st.cursor++;
+                    clamp_scroll(&st);
+                } else {
+                    /* Wrap to top action bar */
+                    st.top_focus = TOP_NETWORK;
+                }
+            }
             st.marquee_offset = 0;
             marquee_start = now_ms();
         } else if (ev == EV_CTX_MENU) {
@@ -728,7 +824,9 @@ int main(int argc, char **argv) {
             st.marquee_offset = 0;
             marquee_start = now_ms();
         } else if (ev == EV_BACK) {
-            if (strcmp(st.cwd, "/") != 0) {
+            if (st.top_focus != TOP_NONE) {
+                st.top_focus = TOP_NONE;
+            } else if (strcmp(st.cwd, "/") != 0) {
                 char prev_name[256] = "";
                 const char *sl = strrchr(st.cwd, '/');
                 if (sl && sl[1]) snprintf(prev_name, sizeof(prev_name), "%s", sl + 1);
@@ -738,34 +836,48 @@ int main(int argc, char **argv) {
                 if (psl == parent) parent[1] = '\0';
                 else if (psl) *psl = '\0';
                 load_dir(&st, parent, prev_name);
-                st.marquee_offset = 0;
-                marquee_start = now_ms();
             }
-        } else if (ev == EV_OK && st.list.count > 0) {
-            struct fs_entry sel = st.list.items[st.cursor];
-            if (sel.is_dir) {
-                char prev_name[256] = "";
-                if (sel.is_parent) {
-                    const char *sl = strrchr(st.cwd, '/');
-                    if (sl && sl[1]) snprintf(prev_name, sizeof(prev_name), "%s", sl + 1);
+            st.marquee_offset = 0;
+            marquee_start = now_ms();
+        } else if (ev == EV_OK) {
+            if (st.top_focus == TOP_NETWORK) {
+                refresh_nfs_status(&st);
+                if (st.nfs_mounted) {
+                    if (ui_in_network_share(&st)) load_dir(&st, DEFAULT_START_DIR, NULL);
+                    else load_dir(&st, st.nfs_cfg.mountpoint, NULL);
+                } else {
+                    run_settings(&st);
                 }
-                load_dir(&st, sel.path, prev_name);
                 st.marquee_offset = 0;
                 marquee_start = now_ms();
-            } else {
-                /* Smart short probe before opening in player */
-                ui_draw_browser(&g_osd, &st);
-                ui_draw_overlay(&g_osd, "Проверка формата...", sel.name, 0);
-                osd_present(&g_osd);
-
-                struct probe_result pr;
-                int ok = probe_video_file(sel.path, &pr);
-                if (ok) {
-                    fm_log("probe OK (%s %dx%d): %s", pr.codec, pr.width, pr.height, sel.path);
-                    launch_player(&st, sel.path);
+            } else if (st.top_focus == TOP_SETTINGS) {
+                run_settings(&st);
+                st.marquee_offset = 0;
+                marquee_start = now_ms();
+            } else if (st.list.count > 0) {
+                struct fs_entry sel = st.list.items[st.cursor];
+                if (sel.is_dir) {
+                    char prev_name[256] = "";
+                    if (sel.is_parent) {
+                        const char *sl = strrchr(st.cwd, '/');
+                        if (sl && sl[1]) snprintf(prev_name, sizeof(prev_name), "%s", sl + 1);
+                    }
+                    load_dir(&st, sel.path, prev_name);
                 } else {
-                    fm_log("probe REJECT (%s): %s", pr.reason, sel.path);
-                    show_notice(&st, "Формат не поддерживается", pr.reason, 1, 3200);
+                    /* Smart short probe before opening in player */
+                    ui_draw_browser(&g_osd, &st);
+                    ui_draw_overlay(&g_osd, "Checking Format...", sel.name, 0);
+                    osd_present(&g_osd);
+
+                    struct probe_result pr;
+                    int ok = probe_video_file(sel.path, &pr);
+                    if (ok) {
+                        fm_log("probe OK (%s %dx%d): %s", pr.codec, pr.width, pr.height, sel.path);
+                        launch_player(&st, sel.path);
+                    } else {
+                        fm_log("probe REJECT (%s): %s", pr.reason, sel.path);
+                        show_notice(&st, "Unsupported Format", pr.reason, 1, 3200);
+                    }
                 }
                 st.marquee_offset = 0;
                 marquee_start = now_ms();

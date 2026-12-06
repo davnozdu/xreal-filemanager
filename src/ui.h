@@ -11,6 +11,12 @@ enum clip_mode {
     CLIP_CUT  = 2,
 };
 
+enum top_btn {
+    TOP_NONE     = -1,
+    TOP_NETWORK  = 0, /* "Go to Network Share" / "Go to Local" (when mounted) */
+    TOP_SETTINGS = 1, /* "Settings" */
+};
+
 struct clipboard {
     enum clip_mode mode;
     char path[1024];
@@ -25,7 +31,8 @@ struct ctx_menu_item {
 struct ui_state {
     char cwd[1024];
     struct fs_list list;
-    int cursor;
+    int top_focus;      /* TOP_NONE (-1) = file list, TOP_NETWORK (0), TOP_SETTINGS (1) */
+    int cursor;         /* index in list when top_focus == TOP_NONE */
     int scroll;
     int marquee_offset; /* UTF-8 char offset for selected long filename */
 
@@ -37,10 +44,13 @@ struct ui_state {
     struct clipboard clip;
 };
 
+int ui_in_network_share(const struct ui_state *st);
 void ui_draw_browser(struct osd *d, const struct ui_state *st);
 void ui_draw_context_menu(struct osd *d, const struct ui_state *st,
                           const struct ctx_menu_item *items, int count, int cursor,
                           const char *subject_name);
+void ui_draw_confirm(struct osd *d, const struct ui_state *st,
+                     const char *title, const char *detail, int yes_selected);
 void ui_draw_settings(struct osd *d, const struct ui_state *st, int cursor);
 void ui_draw_overlay(struct osd *d, const char *title, const char *subtitle, int is_error);
 

@@ -97,7 +97,7 @@ static void parse_video_line(const char *dump, int *w_out, int *h_out, int *is_1
 static void probe_in_child(const char *path, int res_fd) {
     struct probe_result res;
     memset(&res, 0, sizeof(res));
-    snprintf(res.reason, sizeof(res.reason), "Формат не поддерживается");
+    snprintf(res.reason, sizeof(res.reason), "Unsupported format");
 
     /* Load FFmpeg libraries in the same priority order as xreal_miniplay */
     static const char *const util_paths[] = {
@@ -135,7 +135,7 @@ static void probe_in_child(const char *path, int res_fd) {
     void *h_codec = dlopen_any(codec_paths);
     void *h_fmt = dlopen_any(fmt_paths);
     if (!h_util || !h_codec || !h_fmt) {
-        snprintf(res.reason, sizeof(res.reason), "Библиотеки FFmpeg не найдены");
+        snprintf(res.reason, sizeof(res.reason), "FFmpeg libraries not found");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
@@ -150,7 +150,7 @@ static void probe_in_child(const char *path, int res_fd) {
     fn_avcodec_find_decoder_by_name p_dec_name = (fn_avcodec_find_decoder_by_name)dlsym(h_codec, "avcodec_find_decoder_by_name");
 
     if (!p_dict_set || !p_dict_free || !p_open || !p_info || !p_best || !p_dump || !p_close) {
-        snprintf(res.reason, sizeof(res.reason), "Несовместимая версия FFmpeg");
+        snprintf(res.reason, sizeof(res.reason), "Incompatible FFmpeg version");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
@@ -163,7 +163,7 @@ static void probe_in_child(const char *path, int res_fd) {
     void *fmt = NULL;
     if (p_open(&fmt, path, NULL, &opts) < 0) {
         p_dict_free(&opts);
-        snprintf(res.reason, sizeof(res.reason), "Формат не поддерживается");
+        snprintf(res.reason, sizeof(res.reason), "Unsupported container format");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
@@ -171,7 +171,7 @@ static void probe_in_child(const char *path, int res_fd) {
 
     if (p_info(fmt, NULL) < 0) {
         p_close(&fmt);
-        snprintf(res.reason, sizeof(res.reason), "Не удалось прочитать потоки");
+        snprintf(res.reason, sizeof(res.reason), "Cannot read stream info");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
@@ -181,13 +181,13 @@ static void probe_in_child(const char *path, int res_fd) {
     int vidx = p_best(fmt, 0, -1, -1, &decoder, 0);
     if (vidx < 0) {
         p_close(&fmt);
-        snprintf(res.reason, sizeof(res.reason), "В файле нет видеопотока");
+        snprintf(res.reason, sizeof(res.reason), "No video stream in file");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
     if (!decoder) {
         p_close(&fmt);
-        snprintf(res.reason, sizeof(res.reason), "Видеокодек не поддерживается");
+        snprintf(res.reason, sizeof(res.reason), "Unsupported video codec");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
@@ -201,7 +201,7 @@ static void probe_in_child(const char *path, int res_fd) {
         int has_sw_av1 = p_dec_name && (p_dec_name("libdav1d") || p_dec_name("libaom-av1"));
         if (!has_sw_av1) {
             p_close(&fmt);
-            snprintf(res.reason, sizeof(res.reason), "Кодек AV1 не поддерживается");
+            snprintf(res.reason, sizeof(res.reason), "AV1 codec is not supported");
             (void)!write(res_fd, &res, sizeof(res));
             _exit(0);
         }
@@ -227,7 +227,7 @@ static void probe_in_child(const char *path, int res_fd) {
     p_close(&fmt);
 
     if (is_image_demuxer(dump)) {
-        snprintf(res.reason, sizeof(res.reason), "Это изображение, не видео");
+        snprintf(res.reason, sizeof(res.reason), "Image file, not a video");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
@@ -236,13 +236,13 @@ static void probe_in_child(const char *path, int res_fd) {
     parse_video_line(dump, &res.width, &res.height, &is_10bit);
 
     if (res.width > MAX_VIDEO_WIDTH || res.height > MAX_VIDEO_HEIGHT) {
-        snprintf(res.reason, sizeof(res.reason), "Разрешение %dx%d > 1080p", res.width, res.height);
+        snprintf(res.reason, sizeof(res.reason), "Resolution %dx%d exceeds 1080p", res.width, res.height);
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
 
     if (cname && strcmp(cname, "hevc") == 0 && is_10bit) {
-        snprintf(res.reason, sizeof(res.reason), "HEVC 10-bit не поддерживается");
+        snprintf(res.reason, sizeof(res.reason), "HEVC 10-bit is not supported");
         (void)!write(res_fd, &res, sizeof(res));
         _exit(0);
     }
@@ -255,11 +255,11 @@ static void probe_in_child(const char *path, int res_fd) {
 
 int probe_video_file(const char *path, struct probe_result *out) {
     memset(out, 0, sizeof(*out));
-    snprintf(out->reason, sizeof(out->reason), "Формат не поддерживается");
+    snprintf(out->reason, sizeof(out->reason), "Unsupported format");
 
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) {
-        snprintf(out->reason, sizeof(out->reason), "Файл недоступен или пуст");
+        snprintf(out->reason, sizeof(out->reason), "File unavailable or empty");
         return 0;
     }
 
@@ -291,7 +291,7 @@ int probe_video_file(const char *path, struct probe_result *out) {
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
             close(pfd[0]);
-            snprintf(out->reason, sizeof(out->reason), "Таймаут проверки файла");
+            snprintf(out->reason, sizeof(out->reason), "Probe timed out");
             return 0;
         }
         usleep(20000);
@@ -304,6 +304,6 @@ int probe_video_file(const char *path, struct probe_result *out) {
         *out = got;
         return out->playable;
     }
-    snprintf(out->reason, sizeof(out->reason), "Ошибка проверки формата");
+    snprintf(out->reason, sizeof(out->reason), "Format probe error");
     return 0;
 }

@@ -95,6 +95,10 @@ static void test_fs_sort_and_copy_move(const char *tmp) {
     assert(stat(moved, &st) == 0 && st.st_size == 1);
     assert(stat(f1, &st) != 0);
 
+    /* Delete moved file */
+    assert(fs_delete(moved, err, sizeof(err)) == 0);
+    assert(stat(moved, &st) != 0);
+
     printf("[PASS] test_fs_sort_and_copy_move\n");
 }
 
