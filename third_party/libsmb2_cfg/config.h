@@ -3,6 +3,7 @@
 #define LIBSMB2_CONFIG_H
 
 #define HAVE_ARPA_INET_H 1
+#define HAVE_DEV_URANDOM 1
 #define HAVE_DLFCN_H 1
 #define HAVE_ERRNO_H 1
 #define HAVE_FCNTL_H 1

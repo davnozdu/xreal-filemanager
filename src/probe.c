@@ -99,7 +99,7 @@ static void probe_in_child(const char *path, int res_fd) {
     memset(&res, 0, sizeof(res));
     snprintf(res.reason, sizeof(res.reason), "Unsupported format");
 
-    /* Load FFmpeg libraries in the same priority order as xreal_miniplay */
+    /* Load all 5 FFmpeg libraries in dependency order (same as /usrdata/opt/ffmpeg60/preload) */
     static const char *const util_paths[] = {
         "/usrdata/opt/ffmpeg60/lib/libavutil.so.58",
         "/usrdata/pilot/bin/libavutil.so.58",
@@ -107,6 +107,26 @@ static void probe_in_child(const char *path, int res_fd) {
 #ifdef __APPLE__
         "/opt/homebrew/lib/libavutil.dylib",
         "/usr/local/lib/libavutil.dylib",
+#endif
+        NULL
+    };
+    static const char *const swr_paths[] = {
+        "/usrdata/opt/ffmpeg60/lib/libswresample.so.4",
+        "/usrdata/pilot/bin/libswresample.so.4",
+        "libswresample.so.4",
+#ifdef __APPLE__
+        "/opt/homebrew/lib/libswresample.dylib",
+        "/usr/local/lib/libswresample.dylib",
+#endif
+        NULL
+    };
+    static const char *const sws_paths[] = {
+        "/usrdata/opt/ffmpeg60/lib/libswscale.so.7",
+        "/usrdata/pilot/bin/libswscale.so.7",
+        "libswscale.so.7",
+#ifdef __APPLE__
+        "/opt/homebrew/lib/libswscale.dylib",
+        "/usr/local/lib/libswscale.dylib",
 #endif
         NULL
     };
@@ -132,6 +152,8 @@ static void probe_in_child(const char *path, int res_fd) {
     };
 
     void *h_util = dlopen_any(util_paths);
+    (void)dlopen_any(swr_paths);
+    (void)dlopen_any(sws_paths);
     void *h_codec = dlopen_any(codec_paths);
     void *h_fmt = dlopen_any(fmt_paths);
     if (!h_util || !h_codec || !h_fmt) {

@@ -81,7 +81,9 @@ def build_device(output: Path):
             if proc.wait() != 0:
                 raise SystemExit('compile failed')
 
-        link_cmd = [*cc, *map(str, objs), '-ldl', '-s', '-o', str(output)]
+        link_cmd = [*cc, *map(str, objs), '-ldl', '-s',
+                    '-Wl,--disable-new-dtags,-rpath,/usrdata/opt/ffmpeg60/lib:/usrdata/pilot/bin:/lib:/usr/lib',
+                    '-o', str(output)]
         subprocess.run(link_cmd, check=True)
     print(f'Built {output} ({output.stat().st_size} bytes)')
 
