@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -123,8 +124,121 @@ static int cmp_entries(const void *pa, const void *pb) {
     return strcasecmp(a->name, b->name);
 }
 
+/* ------------------------------------------------------------------ RAM Dir Cache + Parallel lstat */
+
+enum {
+    DIR_CACHE_SLOTS = 6,
+    DIR_CACHE_TTL_S = 60,
+    STAT_THREADS    = 16,
+};
+
+struct dir_cache_slot {
+    char dir[1024];
+    enum sort_mode sort;
+    int show_hidden;
+    time_t saved_at;
+    struct fs_entry *items;
+    int count;
+};
+
+static struct dir_cache_slot g_dcache[DIR_CACHE_SLOTS];
+
+void fs_cache_invalidate(const char *dir) {
+    for (int i = 0; i < DIR_CACHE_SLOTS; i++) {
+        if (!g_dcache[i].items) continue;
+        if (!dir || strcmp(g_dcache[i].dir, dir) == 0) {
+            free(g_dcache[i].items);
+            memset(&g_dcache[i], 0, sizeof(g_dcache[i]));
+        }
+    }
+}
+
+static int cache_lookup(const char *dir, enum sort_mode sort, int show_hidden, struct fs_list *out) {
+    time_t now = time(NULL);
+    for (int i = 0; i < DIR_CACHE_SLOTS; i++) {
+        struct dir_cache_slot *s = &g_dcache[i];
+        if (!s->items) continue;
+        if (now - s->saved_at > DIR_CACHE_TTL_S) {
+            free(s->items);
+            memset(s, 0, sizeof(*s));
+            continue;
+        }
+        if (s->sort == sort && s->show_hidden == show_hidden && strcmp(s->dir, dir) == 0) {
+            size_t bytes = (size_t)s->count * sizeof(struct fs_entry);
+            out->items = bytes ? malloc(bytes) : NULL;
+            if (bytes && !out->items) return 0;
+            if (bytes) memcpy(out->items, s->items, bytes);
+            out->count = s->count;
+            out->cap = s->count;
+            s->saved_at = now;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void cache_store(const char *dir, enum sort_mode sort, int show_hidden, const struct fs_list *list) {
+    if (list->count <= 0) return;
+    int slot = -1;
+    time_t oldest = 0;
+    for (int i = 0; i < DIR_CACHE_SLOTS; i++) {
+        if (!g_dcache[i].items || strcmp(g_dcache[i].dir, dir) == 0) { slot = i; break; }
+        if (slot < 0 || g_dcache[i].saved_at < oldest) {
+            slot = i;
+            oldest = g_dcache[i].saved_at;
+        }
+    }
+    if (slot < 0) slot = 0;
+    free(g_dcache[slot].items);
+    memset(&g_dcache[slot], 0, sizeof(g_dcache[slot]));
+
+    size_t bytes = (size_t)list->count * sizeof(struct fs_entry);
+    g_dcache[slot].items = malloc(bytes);
+    if (!g_dcache[slot].items) return;
+    memcpy(g_dcache[slot].items, list->items, bytes);
+    snprintf(g_dcache[slot].dir, sizeof(g_dcache[slot].dir), "%s", dir);
+    g_dcache[slot].sort = sort;
+    g_dcache[slot].show_hidden = show_hidden;
+    g_dcache[slot].saved_at = time(NULL);
+    g_dcache[slot].count = list->count;
+}
+
+struct stat_job {
+    struct fs_entry *items;
+    int count;
+    int next_idx;
+    pthread_mutex_t mu;
+};
+
+static void *stat_worker(void *arg) {
+    struct stat_job *job = arg;
+    for (;;) {
+        pthread_mutex_lock(&job->mu);
+        int start = job->next_idx;
+        int end = start + 16;
+        if (end > job->count) end = job->count;
+        job->next_idx = end;
+        pthread_mutex_unlock(&job->mu);
+        if (start >= end) break;
+
+        for (int i = start; i < end; i++) {
+            struct fs_entry *e = &job->items[i];
+            if (e->is_parent) continue;
+            struct stat st;
+            if (lstat(e->path, &st) == 0) {
+                e->is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+                e->size = (int64_t)st.st_size;
+                e->mtime = st.st_mtime;
+            }
+        }
+    }
+    return NULL;
+}
+
 int fs_list_dir(const char *dir, enum sort_mode sort, int show_hidden, struct fs_list *out) {
     memset(out, 0, sizeof(*out));
+    if (cache_lookup(dir, sort, show_hidden, out)) return 0;
+
     DIR *d = opendir(dir);
     if (!d) return -1;
 
@@ -153,19 +267,41 @@ int fs_list_dir(const char *dir, enum sort_mode sort, int show_hidden, struct fs
         snprintf(e.name, sizeof(e.name), "%s", de->d_name);
         if (!strcmp(dir, "/")) snprintf(e.path, sizeof(e.path), "/%s", de->d_name);
         else snprintf(e.path, sizeof(e.path), "%s/%s", dir, de->d_name);
-
-        struct stat st;
-        if (lstat(e.path, &st) == 0) {
-            e.is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
-            e.size = (int64_t)st.st_size;
-            e.mtime = st.st_mtime;
-        }
+        if (de->d_type == DT_DIR) e.is_dir = 1;
         if (list_push(out, &e) != 0) break;
     }
     closedir(d);
 
+    /* Fetch metadata: parallel 16-thread lstat for large directories (huge NFS speedup!) */
+    if (out->count > 64) {
+        struct stat_job job = {
+            .items = out->items,
+            .count = out->count,
+            .next_idx = 0,
+            .mu = PTHREAD_MUTEX_INITIALIZER,
+        };
+        pthread_t threads[STAT_THREADS];
+        int spawned = 0;
+        for (int t = 0; t < STAT_THREADS; t++) {
+            if (pthread_create(&threads[t], NULL, stat_worker, &job) == 0) spawned++;
+        }
+        for (int t = 0; t < spawned; t++) pthread_join(threads[t], NULL);
+        pthread_mutex_destroy(&job.mu);
+    } else {
+        for (int i = 0; i < out->count; i++) {
+            if (out->items[i].is_parent) continue;
+            struct stat st;
+            if (lstat(out->items[i].path, &st) == 0) {
+                out->items[i].is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+                out->items[i].size = (int64_t)st.st_size;
+                out->items[i].mtime = st.st_mtime;
+            }
+        }
+    }
+
     g_sort_mode = sort;
     if (out->count > 1) qsort(out->items, (size_t)out->count, sizeof(out->items[0]), cmp_entries);
+    cache_store(dir, sort, show_hidden, out);
     return 0;
 }
 

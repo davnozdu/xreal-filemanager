@@ -81,7 +81,7 @@ def build_device(output: Path):
             if proc.wait() != 0:
                 raise SystemExit('compile failed')
 
-        link_cmd = [*cc, *map(str, objs), '-ldl', '-s',
+        link_cmd = [*cc, *map(str, objs), '-ldl', '-lpthread', '-s',
                     '-Wl,--disable-new-dtags,-rpath,/usrdata/opt/ffmpeg60/lib:/usrdata/pilot/bin:/lib:/usr/lib',
                     '-o', str(output)]
         subprocess.run(link_cmd, check=True)
@@ -101,7 +101,7 @@ def run_host_tests():
         str(SRC / 'smb_fuse.c'),
         str(SRC / 'pos.c'),
         str(SRC / 'probe.c'),
-        '-ldl',
+        '-ldl', '-lpthread',
         '-o', str(test_bin),
     ]
     print(' '.join(cmd))

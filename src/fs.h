@@ -46,6 +46,7 @@ int fm_settings_save(const char *path, const struct fm_settings *s);
 
 void fs_list_free(struct fs_list *list);
 int fs_list_dir(const char *dir, enum sort_mode sort, int show_hidden, struct fs_list *out);
+void fs_cache_invalidate(const char *dir); /* NULL = clear all RAM dir cache */
 
 /* Copy, move, or delete src (file or directory). Returns 0 on success. */
 int fs_copy(const char *src, const char *dst_dir, char *err, size_t err_cap);

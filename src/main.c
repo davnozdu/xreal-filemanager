@@ -787,6 +787,7 @@ static void run_settings(struct ui_state *st) {
                     }
                     if (nfs_umount(st->nfs_cfg.mountpoint, err, sizeof(err)) == 0) {
                         st->nfs_mounted = 0;
+                        fs_cache_invalidate(NULL);
                         fm_log("Network volume unmounted: %s", st->nfs_cfg.mountpoint);
                         ui_draw_settings(&g_osd, st, cursor);
                         ui_draw_overlay(&g_osd, "Volume Unmounted", st->nfs_cfg.mountpoint, 0);
@@ -886,6 +887,7 @@ static void run_context_menu(struct ui_state *st) {
                     ui_draw_overlay(&g_osd, "Deleting...", target_name, 0);
                     osd_present(&g_osd);
                     if (fs_delete(target_path, err, sizeof(err)) == 0) {
+                        fs_cache_invalidate(st->cwd);
                         int old_cur = st->cursor;
                         load_dir(st, st->cwd, NULL);
                         if (old_cur >= st->list.count) old_cur = st->list.count - 1;
@@ -929,6 +931,7 @@ static void run_context_menu(struct ui_state *st) {
                          ? fs_copy(st->clip.path, st->cwd, err, sizeof(err))
                          : fs_move(st->clip.path, st->cwd, err, sizeof(err));
                 if (rc == 0) {
+                    fs_cache_invalidate(NULL);
                     char done_name[256];
                     snprintf(done_name, sizeof(done_name), "%s", st->clip.name);
                     if (st->clip.mode == CLIP_CUT) st->clip.mode = CLIP_NONE;
@@ -1091,6 +1094,20 @@ int main(int argc, char **argv) {
                 if (st.nfs_mounted) {
                     if (ui_in_network_share(&st)) load_dir(&st, DEFAULT_START_DIR, NULL);
                     else load_dir(&st, st.nfs_cfg.mountpoint, NULL);
+                } else if (st.nfs_cfg.loaded) {
+                    char err[256] = "";
+                    ui_draw_browser(&g_osd, &st);
+                    ui_draw_overlay(&g_osd, "Mounting Volume...", st.nfs_cfg.server, 0);
+                    osd_present(&g_osd);
+                    if (nfs_mount(&st.nfs_cfg, err, sizeof(err)) == 0) {
+                        st.nfs_mounted = nfs_is_mounted(st.nfs_cfg.mountpoint);
+                        fs_cache_invalidate(NULL);
+                        fm_log("Network volume mounted via top button at %s", st.nfs_cfg.mountpoint);
+                        load_dir(&st, st.nfs_cfg.mountpoint, NULL);
+                    } else {
+                        fm_log("Mount failed: %s", err);
+                        show_notice(&st, "Mount Failed", err, 1, 3200);
+                    }
                 } else {
                     run_settings(&st);
                 }

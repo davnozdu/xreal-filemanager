@@ -150,7 +150,8 @@ void ui_draw_browser(struct osd *d, const struct ui_state *st) {
                      st->nfs_cfg.mountpoint);
         }
     } else {
-        snprintf(net_label, sizeof(net_label), "[ Network Share: OFF (Mount in Settings) ]");
+        snprintf(net_label, sizeof(net_label), "[ => Mount & Open Network Share (%s) ]",
+                 st->nfs_cfg.server[0] ? st->nfs_cfg.server : "NFS/SMB");
     }
     osd_text(d, MARGIN_X + 20, TOPBAR_Y + 13, net_label, 2, 46);
 
