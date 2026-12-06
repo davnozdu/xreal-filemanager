@@ -231,7 +231,9 @@ static void pump_keys(void) {
             continue;
         }
         if (ev.code == KEY_CODE_MODE) {
-            if (ev.value == 1 && pending_count < 16) pending[pending_count++] = EV_OK;
+            /* Trigger OK on key release (matching xreal_launcher/xreal_plex) so exiting
+             * never leaves a dangling release event for the launcher menu. */
+            if (ev.value == 0 && pending_count < 16) pending[pending_count++] = EV_OK;
             continue;
         }
         if (ev.code == KEY_CODE_UP && (ev.value == 1 || ev.value == 2)) {
@@ -1057,6 +1059,13 @@ int main(int argc, char **argv) {
     }
 
     fs_list_free(&st.list);
+    /* Wait until temple buttons are released so the launcher menu does not receive
+     * a stray press/release immediately upon reopening. */
+    for (int i = 0; i < 40; i++) {
+        if (!keys_is_down(g_kfd, KEY_CODE_MODE) && !keys_is_down(g_kfd, KEY_CODE_ALT)) break;
+        usleep(25000);
+    }
+    reset_input_state();
     screen_close();
     close(g_kfd);
     unlink(PID_FILE);
