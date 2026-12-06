@@ -1,0 +1,6 @@
+id=xreal_rc_bridge
+name=XREAL Bluetooth Remote Bridge
+version=v1.0.0
+versionCode=100
+author=davnozdu
+description=Grabs Xiaomi RC (or configured BT remote) globally even with screen OFF and forwards buttons over USB UDP to XREAL One Pro glasses (169.254.1.1:8769).
