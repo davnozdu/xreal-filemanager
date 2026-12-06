@@ -52,6 +52,11 @@ int fs_copy(const char *src, const char *dst_dir, char *err, size_t err_cap);
 int fs_move(const char *src, const char *dst_dir, char *err, size_t err_cap);
 int fs_delete(const char *path, char *err, size_t err_cap);
 
+/* System partition protection: write/delete is ONLY allowed inside /media_data
+ * (2 GB user storage) and the mounted network share. Everything else is RO. */
+int fs_is_writable_dir(const char *dir, const char *net_mp, int net_mounted);
+int fs_can_modify_item(const char *path, const char *net_mp, int net_mounted);
+
 /* Format size/date helpers for UI */
 void fs_format_size(int64_t bytes, char *buf, size_t cap);
 void fs_format_date(time_t t, char *buf, size_t cap);

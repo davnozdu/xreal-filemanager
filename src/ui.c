@@ -265,12 +265,14 @@ void ui_draw_browser(struct osd *d, const struct ui_state *st) {
                  st->clip.mode == CLIP_COPY ? "COPY" : "CUT", st->clip.name);
         osd_text(d, MARGIN_X + 24, STATUS_Y + 4, cmsg, 2, 68);
     } else if (st->list.count > 0 && st->top_focus == TOP_NONE) {
+        int rw = fs_is_writable_dir(st->cwd, st->nfs_cfg.mountpoint, st->nfs_mounted);
         char info[160];
-        snprintf(info, sizeof(info), "Item %d / %d   Sort: %s   Resume: %s",
+        snprintf(info, sizeof(info), "[%s]  Item %d / %d   Sort: %s   Resume: %s",
+                 rw ? "RW" : "RO-SYSTEM",
                  st->cursor + 1, st->list.count,
                  sort_mode_label(st->settings.sort),
                  st->settings.remember_pos ? "ON" : "OFF");
-        osd_text(d, MARGIN_X + 24, STATUS_Y + 4, info, 2, 82);
+        osd_text(d, MARGIN_X + 24, STATUS_Y + 4, info, 2, 86);
     } else {
         char info[128];
         snprintf(info, sizeof(info), "Sort: %s   Resume(80): %s",

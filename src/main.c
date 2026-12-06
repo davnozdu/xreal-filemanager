@@ -775,17 +775,24 @@ static void run_settings(struct ui_state *st) {
 static void run_context_menu(struct ui_state *st) {
     const struct fs_entry *sel = (st->top_focus == TOP_NONE && st->list.count > 0 && st->cursor < st->list.count)
                                  ? &st->list.items[st->cursor] : NULL;
-    int can_act = sel && !sel->is_parent;
+    int can_copy = sel && !sel->is_parent;
+    int can_mod  = can_copy && fs_can_modify_item(sel->path, st->nfs_cfg.mountpoint, st->nfs_mounted);
+    int can_paste = st->clip.mode != CLIP_NONE &&
+                    fs_is_writable_dir(st->cwd, st->nfs_cfg.mountpoint, st->nfs_mounted);
 
     struct ctx_menu_item items[8];
     int n = 0;
-    if (can_act) {
+    if (can_mod) {
         items[n++] = (struct ctx_menu_item){ACT_DELETE, "Delete"};
+    }
+    if (can_copy) {
         items[n++] = (struct ctx_menu_item){ACT_COPY,   "Copy"};
+    }
+    if (can_mod) {
         items[n++] = (struct ctx_menu_item){ACT_CUT,    "Cut"};
     }
-    if (st->clip.mode != CLIP_NONE) {
-        items[n++] = (struct ctx_menu_item){ACT_PASTE, "Paste here"};
+    if (can_paste) {
+        items[n++] = (struct ctx_menu_item){ACT_PASTE,  "Paste here"};
     }
     if (st->nfs_mounted) {
         items[n++] = (struct ctx_menu_item){ACT_GOTO_NET,
@@ -796,7 +803,7 @@ static void run_context_menu(struct ui_state *st) {
     items[n++] = (struct ctx_menu_item){ACT_CLOSE_MENU, "Close"};
 
     int cursor = 0;
-    const char *subj = can_act ? sel->name : st->cwd;
+    const char *subj = can_copy ? sel->name : st->cwd;
 
     for (;;) {
         ui_draw_context_menu(&g_osd, st, items, n, cursor, subj);
@@ -813,7 +820,11 @@ static void run_context_menu(struct ui_state *st) {
             int act = items[cursor].id;
             if (act == ACT_CLOSE_MENU) {
                 return;
-            } else if (act == ACT_DELETE && can_act) {
+            } else if (act == ACT_DELETE && can_mod) {
+                if (!fs_can_modify_item(sel->path, st->nfs_cfg.mountpoint, st->nfs_mounted)) {
+                    show_notice(st, "System Partition Protected", "Delete allowed only in /media_data & Share", 1, 2600);
+                    return;
+                }
                 char target_path[1024], target_name[256];
                 snprintf(target_path, sizeof(target_path), "%s", sel->path);
                 snprintf(target_name, sizeof(target_name), "%s", sel->name);
@@ -834,19 +845,28 @@ static void run_context_menu(struct ui_state *st) {
                     }
                 }
                 return;
-            } else if (act == ACT_COPY && can_act) {
+            } else if (act == ACT_COPY && can_copy) {
                 st->clip.mode = CLIP_COPY;
                 snprintf(st->clip.path, sizeof(st->clip.path), "%s", sel->path);
                 snprintf(st->clip.name, sizeof(st->clip.name), "%s", sel->name);
                 show_notice(st, "Copied to Clipboard", sel->name, 0, 1100);
                 return;
-            } else if (act == ACT_CUT && can_act) {
+            } else if (act == ACT_CUT && can_mod) {
                 st->clip.mode = CLIP_CUT;
                 snprintf(st->clip.path, sizeof(st->clip.path), "%s", sel->path);
                 snprintf(st->clip.name, sizeof(st->clip.name), "%s", sel->name);
                 show_notice(st, "Cut to Clipboard", sel->name, 0, 1100);
                 return;
-            } else if (act == ACT_PASTE && st->clip.mode != CLIP_NONE) {
+            } else if (act == ACT_PASTE && can_paste) {
+                if (!fs_is_writable_dir(st->cwd, st->nfs_cfg.mountpoint, st->nfs_mounted)) {
+                    show_notice(st, "System Partition Protected", "Paste allowed only in /media_data & Share", 1, 2600);
+                    return;
+                }
+                if (st->clip.mode == CLIP_CUT &&
+                    !fs_can_modify_item(st->clip.path, st->nfs_cfg.mountpoint, st->nfs_mounted)) {
+                    show_notice(st, "System Partition Protected", "Cannot move files out of system partition", 1, 2600);
+                    return;
+                }
                 char err[256] = "";
                 ui_draw_browser(&g_osd, st);
                 ui_draw_overlay(&g_osd,

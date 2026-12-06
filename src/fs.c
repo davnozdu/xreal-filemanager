@@ -341,6 +341,30 @@ int fs_delete(const char *path, char *err, size_t err_cap) {
     return 0;
 }
 
+static int is_under_root(const char *path, const char *root, int strict_child) {
+    if (!path || !path[0] || !root || !root[0]) return 0;
+    char rpath[1024], rroot[1024];
+    const char *p = realpath(path, rpath) ? rpath : path;
+    const char *r = realpath(root, rroot) ? rroot : root;
+    size_t rlen = strlen(r);
+    while (rlen > 1 && r[rlen - 1] == '/') rlen--;
+    if (strncmp(p, r, rlen) != 0) return 0;
+    if (p[rlen] == '\0') return strict_child ? 0 : 1;
+    return p[rlen] == '/';
+}
+
+int fs_is_writable_dir(const char *dir, const char *net_mp, int net_mounted) {
+    if (is_under_root(dir, DEFAULT_START_DIR, 0)) return 1;
+    if (net_mounted && net_mp && net_mp[0] && is_under_root(dir, net_mp, 0)) return 1;
+    return 0;
+}
+
+int fs_can_modify_item(const char *path, const char *net_mp, int net_mounted) {
+    if (is_under_root(path, DEFAULT_START_DIR, 1)) return 1;
+    if (net_mounted && net_mp && net_mp[0] && is_under_root(path, net_mp, 1)) return 1;
+    return 0;
+}
+
 void fs_format_size(int64_t bytes, char *buf, size_t cap) {
     if (bytes < 0) { snprintf(buf, cap, "-"); return; }
     if (bytes < 1024) snprintf(buf, cap, "%lld B", (long long)bytes);

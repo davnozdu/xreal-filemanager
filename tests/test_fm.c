@@ -154,6 +154,24 @@ static void test_pos_store_80_lru(const char *tmp) {
     printf("[PASS] test_pos_store_80_lru\n");
 }
 
+static void test_system_protection(void) {
+    assert(fs_is_writable_dir("/", "/mnt/nfs", 1) == 0);
+    assert(fs_is_writable_dir("/etc", "/mnt/nfs", 1) == 0);
+    assert(fs_is_writable_dir("/usrdata/opt", "/mnt/nfs", 1) == 0);
+    assert(fs_is_writable_dir("/media_data", "/mnt/nfs", 0) == 1);
+    assert(fs_is_writable_dir("/media_data/movies", "/mnt/nfs", 0) == 1);
+    assert(fs_is_writable_dir("/mnt/nfs", "/mnt/nfs", 0) == 0);
+    assert(fs_is_writable_dir("/mnt/nfs", "/mnt/nfs", 1) == 1);
+    assert(fs_is_writable_dir("/mnt/nfs/Films", "/mnt/nfs", 1) == 1);
+
+    assert(fs_can_modify_item("/media_data", "/mnt/nfs", 1) == 0);
+    assert(fs_can_modify_item("/media_data/a.mp4", "/mnt/nfs", 1) == 1);
+    assert(fs_can_modify_item("/etc/passwd", "/mnt/nfs", 1) == 0);
+    assert(fs_can_modify_item("/mnt/nfs", "/mnt/nfs", 1) == 0);
+    assert(fs_can_modify_item("/mnt/nfs/Films/a.mkv", "/mnt/nfs", 1) == 1);
+    printf("[PASS] test_system_protection\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/xreal_fm_test_XXXXXX";
     char *tmp = mkdtemp(tmpl);
@@ -163,6 +181,7 @@ int main(void) {
     test_fs_sort_and_copy_move(tmp);
     test_probe_rejects_text(tmp);
     test_pos_store_80_lru(tmp);
+    test_system_protection();
 
     printf("ALL TESTS PASSED\n");
     return 0;
