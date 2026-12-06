@@ -7,7 +7,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <linux/input.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -121,12 +123,41 @@ static uint16_t map_rc_key(uint16_t code) {
     }
 }
 
+/* Bind UDP socket to the USB interface carrying 169.254.x.x (e.g. eth1) so
+ * Android policy routing never sends glasses traffic out wlan0. */
+static int bind_to_usb_iface(int sock, char *bound_name, size_t cap) {
+    struct ifaddrs *ifa = NULL;
+    if (getifaddrs(&ifa) != 0) return -1;
+    int ok = -1;
+    for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (!(p->ifa_flags & IFF_UP)) continue;
+        uint32_t addr = ntohl(((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr);
+        if ((addr >> 16) == 0xa9fe) { /* 169.254.x.x */
+            if (setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE,
+                           p->ifa_name, (socklen_t)(strlen(p->ifa_name) + 1)) == 0) {
+                if (bound_name && cap) snprintf(bound_name, cap, "%s", p->ifa_name);
+                ok = 0;
+                break;
+            }
+        }
+    }
+    freeifaddrs(ifa);
+    return ok;
+}
+
 static void send_pkt(int sock, const struct sockaddr_in *dst, uint16_t code, uint16_t value) {
+    static char cur_iface[32] = "";
     struct rc_packet pkt;
     pkt.magic = htonl(RC_MAGIC);
     pkt.code = htons(code);
     pkt.value = htons(value);
-    (void)sendto(sock, &pkt, sizeof(pkt), 0, (const struct sockaddr *)dst, sizeof(*dst));
+    if (sendto(sock, &pkt, sizeof(pkt), 0, (const struct sockaddr *)dst, sizeof(*dst)) < 0 || !cur_iface[0]) {
+        if (bind_to_usb_iface(sock, cur_iface, sizeof(cur_iface)) == 0) {
+            fprintf(stderr, "xreal_rc_phone: bound UDP to %s\n", cur_iface);
+            (void)sendto(sock, &pkt, sizeof(pkt), 0, (const struct sockaddr *)dst, sizeof(*dst));
+        }
+    }
 }
 
 static void scan_devices(const char *match, struct grabbed_dev *devs, int *count) {
