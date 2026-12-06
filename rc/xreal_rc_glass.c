@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #define RC_PORT          8769
+#define RC_LOCAL_PORT    8770
 #define RC_MAGIC         0x58524331u /* "XRC1" */
 #define PLAYER_CONF_PATH "/usrdata/xreal_miniplay.conf"
 
@@ -49,6 +50,9 @@ struct rc_packet {
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
+static int g_local_sock = -1;
+static struct sockaddr_in g_local_dst;
+
 static void inject_key(int fd, uint16_t code, int32_t value) {
     struct input_event ev[2];
     memset(ev, 0, sizeof(ev));
@@ -61,6 +65,17 @@ static void inject_key(int fd, uint16_t code, int32_t value) {
     ev[1].code = SYN_REPORT;
     ev[1].value = 0;
     (void)!write(fd, ev, sizeof(ev));
+
+    /* Also forward to local foreground app (127.0.0.1:8770) because Linux evdev_write
+     * returns -EBUSY whenever an app holds EVIOCGRAB on /dev/input/event0. */
+    if (g_local_sock >= 0) {
+        struct rc_packet lp;
+        lp.magic = htonl(RC_MAGIC);
+        lp.code = htons(code);
+        lp.value = htons((uint16_t)value);
+        (void)sendto(g_local_sock, &lp, sizeof(lp), 0,
+                     (const struct sockaddr *)&g_local_dst, sizeof(g_local_dst));
+    }
 }
 
 static void tap_key(int fd, uint16_t code, int count) {
@@ -167,6 +182,12 @@ int main(int argc, char **argv) {
         close(efd);
         return 1;
     }
+
+    g_local_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&g_local_dst, 0, sizeof(g_local_dst));
+    g_local_dst.sin_family = AF_INET;
+    g_local_dst.sin_port = htons(RC_LOCAL_PORT);
+    g_local_dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     while (!g_stop) {
         struct rc_packet pkt;

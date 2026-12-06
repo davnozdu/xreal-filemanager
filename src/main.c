@@ -9,10 +9,12 @@
 #include "probe.h"
 #include "ui.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -20,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -60,7 +63,32 @@ enum ctx_action {
 
 static struct osd g_osd;
 static int g_kfd = -1;
+static int g_rcfd = -1;
 static pid_t g_pilot_pid = 0;
+
+struct rc_udp_pkt {
+    uint32_t magic;
+    uint16_t code;
+    uint16_t value;
+};
+
+static int rc_udp_open(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(8770);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        close(s);
+        return -1;
+    }
+    return s;
+}
 static volatile sig_atomic_t g_quit = 0;
 
 static char g_fm_conf[512] = DEFAULT_FM_CONF;
@@ -171,7 +199,10 @@ static int screen_open(void) {
         usleep(100000);
     }
     for (int i = 0; i < 10; i++) {
-        if (osd_open(&g_osd, 1) == 0) return 0;
+        if (osd_open(&g_osd, 1) == 0) {
+            if (g_rcfd < 0) g_rcfd = rc_udp_open();
+            return 0;
+        }
         usleep(200000);
     }
     fm_log("osd_open failed");
@@ -180,6 +211,7 @@ static int screen_open(void) {
 }
 
 static void screen_close(void) {
+    if (g_rcfd >= 0) { close(g_rcfd); g_rcfd = -1; }
     keys_ungrab(g_kfd);
     osd_close(&g_osd);
 }
@@ -203,47 +235,52 @@ static void reset_input_state(void) {
     while (g_kfd >= 0 && read(g_kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
 }
 
+static void handle_raw_key(uint16_t code, int32_t value) {
+    last_key_at = now_ms();
+    if (code == KEY_CODE_ALT) {
+        if (value == 1) {
+            alt_down_at = last_key_at;
+            alt_hold_fired = 0;
+        } else if (value == 0) {
+            if (alt_down_at && !alt_hold_fired) {
+                alt_taps++;
+                if (alt_taps >= 2) {
+                    alt_taps = 0;
+                    alt_deadline = 0;
+                    if (pending_count < 16) pending[pending_count++] = EV_CTX_MENU;
+                } else {
+                    alt_deadline = last_key_at + ALT_DOUBLE_MS;
+                }
+            }
+            alt_down_at = 0;
+            alt_hold_fired = 0;
+        }
+        return;
+    }
+    if (code == KEY_CODE_MODE) {
+        if (value == 0 && pending_count < 16) pending[pending_count++] = EV_OK;
+        return;
+    }
+    if (code == KEY_CODE_UP && (value == 1 || value == 2)) {
+        if (pending_count < 16) pending[pending_count++] = EV_UP;
+        return;
+    }
+    if (code == KEY_CODE_DOWN && (value == 1 || value == 2)) {
+        if (pending_count < 16) pending[pending_count++] = EV_DOWN;
+        return;
+    }
+}
+
 static void pump_keys(void) {
     struct input_event ev;
     while (g_kfd >= 0 && read(g_kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY) continue;
-        last_key_at = now_ms();
-
-        if (ev.code == KEY_CODE_ALT) {
-            if (ev.value == 1) {
-                alt_down_at = last_key_at;
-                alt_hold_fired = 0;
-            } else if (ev.value == 0) {
-                if (alt_down_at && !alt_hold_fired) {
-                    alt_taps++;
-                    if (alt_taps >= 2) {
-                        /* Double-click ALT -> Context Menu immediately */
-                        alt_taps = 0;
-                        alt_deadline = 0;
-                        if (pending_count < 16) pending[pending_count++] = EV_CTX_MENU;
-                    } else {
-                        alt_deadline = last_key_at + ALT_DOUBLE_MS;
-                    }
-                }
-                alt_down_at = 0;
-                alt_hold_fired = 0;
-            }
-            continue;
-        }
-        if (ev.code == KEY_CODE_MODE) {
-            /* Trigger OK on key release (matching xreal_launcher/xreal_plex) so exiting
-             * never leaves a dangling release event for the launcher menu. */
-            if (ev.value == 0 && pending_count < 16) pending[pending_count++] = EV_OK;
-            continue;
-        }
-        if (ev.code == KEY_CODE_UP && (ev.value == 1 || ev.value == 2)) {
-            if (pending_count < 16) pending[pending_count++] = EV_UP;
-            continue;
-        }
-        if (ev.code == KEY_CODE_DOWN && (ev.value == 1 || ev.value == 2)) {
-            if (pending_count < 16) pending[pending_count++] = EV_DOWN;
-            continue;
-        }
+        handle_raw_key(ev.code, ev.value);
+    }
+    struct rc_udp_pkt pkt;
+    while (g_rcfd >= 0 && recv(g_rcfd, &pkt, sizeof(pkt), 0) == (ssize_t)sizeof(pkt)) {
+        if (ntohl(pkt.magic) != 0x58524331u) continue;
+        handle_raw_key(ntohs(pkt.code), (int32_t)ntohs(pkt.value));
     }
 }
 
@@ -285,10 +322,17 @@ static int next_event(int timeout_ms) {
         if (wait < 0) wait = 0;
         if (wait == 0 && timeout_ms == 0) return EV_NONE;
 
-        struct pollfd p = {.fd = g_kfd, .events = POLLIN};
-        int ready = poll(&p, 1, wait);
-        if (ready > 0 && (p.revents & POLLIN)) continue;
-        if (ready > 0) usleep(50000);
+        struct pollfd pfds[2];
+        int nfds = 0;
+        if (g_kfd >= 0) { pfds[nfds].fd = g_kfd; pfds[nfds].events = POLLIN; nfds++; }
+        if (g_rcfd >= 0) { pfds[nfds].fd = g_rcfd; pfds[nfds].events = POLLIN; nfds++; }
+        int ready = poll(pfds, (nfds_t)nfds, wait);
+        if (ready > 0) {
+            int got_in = 0;
+            for (int i = 0; i < nfds; i++) if (pfds[i].revents & POLLIN) got_in = 1;
+            if (got_in) continue;
+            usleep(50000);
+        }
         if (now_ms() >= until) return EV_NONE;
     }
 }
@@ -936,6 +980,7 @@ int main(int argc, char **argv) {
         pilot_continue();
         return 1;
     }
+    g_rcfd = rc_udp_open();
 
     struct ui_state st;
     memset(&st, 0, sizeof(st));
@@ -1097,6 +1142,7 @@ int main(int argc, char **argv) {
     reset_input_state();
     alarm(3); /* guard against vendor binder/VO deadlock on close */
     screen_close();
+    if (g_rcfd >= 0) close(g_rcfd);
     close(g_kfd);
     unlink(PID_FILE);
     pilot_continue();
