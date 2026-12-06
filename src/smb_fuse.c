@@ -22,20 +22,30 @@
 
 #include "smb2/smb2.h"
 #include "smb2/libsmb2.h"
+#include "smb2/libsmb2-raw.h"
+#include "smb2/libsmb2-share-enum.h"
 
 enum {
     SMB_INODE_MAX      = 4096,
     SMB_FH_MAX         = 64,
     SMB_DH_MAX         = 16,
+    SMB_SHARE_MAX      = 48,
     SMB_ATTR_TTL_MS    = 10000,
-    SMB_READAHEAD_SIZE = 1024 * 1024, /* 1 MB sequential read-ahead buffer */
+    SMB_READAHEAD_SIZE = 1024 * 1024, /* 1 MB sequential read-ahead in RAM */
     SMB_MAX_WRITE      = 131072,
     SMB_FUSE_BUF_SIZE  = SMB_MAX_WRITE + 4096,
 };
 
+struct smb_share_conn {
+    char name[128];
+    struct smb2_context *smb2;
+    uint32_t max_read;
+};
+
 struct smb_inode {
     uint64_t ino;
-    char path[1024];
+    int share_idx;     /* -1 = virtual server root listing all shares */
+    char path[1024];   /* path relative to that share ("" = share root) */
     struct smb2_stat_64 st;
     int64_t cached_at;
     int valid;
@@ -43,6 +53,7 @@ struct smb_inode {
 
 struct smb_fh {
     int used;
+    int share_idx;
     struct smb2fh *fh;
     uint64_t ino;
     uint8_t *ra_buf;
@@ -64,9 +75,11 @@ struct smb_dh {
 };
 
 struct smb_daemon {
-    struct smb2_context *smb2;
+    struct nfs_config cfg;
+    int root_mode; /* 1 = EXPORT=/ (virtual root listing all shares) */
+    struct smb_share_conn shares[SMB_SHARE_MAX];
+    int share_count;
     int fuse_fd;
-    uint32_t max_read;
     struct smb_inode *inodes;
     int inode_count;
     struct smb_fh fhs[SMB_FH_MAX];
@@ -79,32 +92,74 @@ static int64_t mono_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static struct smb2_context *connect_share_ctx(const struct nfs_config *cfg, const char *share,
+                                              char *err, size_t err_cap) {
+    struct smb2_context *smb2 = smb2_init_context();
+    if (!smb2) {
+        if (err && err_cap) snprintf(err, err_cap, "smb2_init_context failed");
+        return NULL;
+    }
+    smb2_set_security_mode(smb2, SMB2_NEGOTIATE_SIGNING_ENABLED);
+    if (cfg->domain[0]) smb2_set_domain(smb2, cfg->domain);
+    if (cfg->user[0]) {
+        smb2_set_user(smb2, cfg->user);
+        smb2_set_password(smb2, cfg->password);
+    } else {
+        smb2_set_user(smb2, "Guest");
+        smb2_set_password(smb2, "");
+    }
+    if (smb2_connect_share(smb2, cfg->server, share, NULL) < 0) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", smb2_get_error(smb2));
+        smb2_destroy_context(smb2);
+        return NULL;
+    }
+    return smb2;
+}
+
+static struct smb2_context *get_share_ctx(struct smb_daemon *d, int share_idx, uint32_t *max_read_out) {
+    if (share_idx < 0 || share_idx >= d->share_count) return NULL;
+    struct smb_share_conn *sc = &d->shares[share_idx];
+    if (!sc->smb2) {
+        sc->smb2 = connect_share_ctx(&d->cfg, sc->name, NULL, 0);
+        if (!sc->smb2) return NULL;
+        sc->max_read = smb2_get_max_read_size(sc->smb2);
+        if (sc->max_read < 65536) sc->max_read = 65536;
+    }
+    if (max_read_out) *max_read_out = sc->max_read;
+    return sc->smb2;
+}
+
 static struct smb_inode *inode_by_ino(struct smb_daemon *d, uint64_t ino) {
     if (ino == 0 || ino > (uint64_t)d->inode_count) return NULL;
     return &d->inodes[ino - 1];
 }
 
-static struct smb_inode *inode_get_or_add(struct smb_daemon *d, const char *path) {
+static struct smb_inode *inode_get_or_add(struct smb_daemon *d, int share_idx, const char *path) {
     for (int i = 0; i < d->inode_count; i++) {
-        if (strcmp(d->inodes[i].path, path) == 0) return &d->inodes[i];
+        if (d->inodes[i].share_idx == share_idx && strcmp(d->inodes[i].path, path) == 0) {
+            return &d->inodes[i];
+        }
     }
     int slot = d->inode_count;
     if (slot >= SMB_INODE_MAX) {
-        /* Simple ring eviction keeping root (index 0) intact */
-        slot = 1 + (rand() % (SMB_INODE_MAX - 1));
+        /* Keep root and top-level share inodes pinned */
+        int min_evict = 1 + (d->root_mode ? d->share_count : 0);
+        if (min_evict >= SMB_INODE_MAX) min_evict = 1;
+        slot = min_evict + (rand() % (SMB_INODE_MAX - min_evict));
     } else {
         d->inode_count++;
     }
     struct smb_inode *n = &d->inodes[slot];
     memset(n, 0, sizeof(*n));
     n->ino = (uint64_t)(slot + 1);
+    n->share_idx = share_idx;
     snprintf(n->path, sizeof(n->path), "%s", path);
     return n;
 }
 
-static void inode_invalidate_path(struct smb_daemon *d, const char *path) {
+static void inode_invalidate_path(struct smb_daemon *d, int share_idx, const char *path) {
     for (int i = 0; i < d->inode_count; i++) {
-        if (strcmp(d->inodes[i].path, path) == 0) {
+        if (d->inodes[i].share_idx == share_idx && strcmp(d->inodes[i].path, path) == 0) {
             d->inodes[i].valid = 0;
             return;
         }
@@ -140,7 +195,8 @@ static int refresh_inode_stat(struct smb_daemon *d, struct smb_inode *n) {
 
     struct smb2_stat_64 st;
     memset(&st, 0, sizeof(st));
-    if (n->ino == 1) {
+    /* Virtual server root OR root of any share is always a directory */
+    if (n->share_idx < 0 || n->path[0] == '\0') {
         st.smb2_type = SMB2_TYPE_DIRECTORY;
         st.smb2_nlink = 2;
         n->st = st;
@@ -148,7 +204,9 @@ static int refresh_inode_stat(struct smb_daemon *d, struct smb_inode *n) {
         n->valid = 1;
         return 0;
     }
-    int rc = smb2_stat(d->smb2, n->path, &st);
+    struct smb2_context *smb2 = get_share_ctx(d, n->share_idx, NULL);
+    if (!smb2) return -EIO;
+    int rc = smb2_stat(smb2, n->path, &st);
     if (rc < 0) return rc;
     n->st = st;
     n->cached_at = now;
@@ -219,9 +277,22 @@ static void handle_getattr(struct smb_daemon *d, const struct fuse_in_header *ih
 static void handle_lookup(struct smb_daemon *d, const struct fuse_in_header *ih, const char *name) {
     struct smb_inode *parent = inode_by_ino(d, ih->nodeid);
     if (!parent) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
-    char full[1024];
-    join_path(parent->path, name, full, sizeof(full));
-    struct smb_inode *n = inode_get_or_add(d, full);
+
+    struct smb_inode *n = NULL;
+    if (parent->share_idx < 0) {
+        /* Virtual server root: lookup a share name */
+        int found = -1;
+        for (int i = 0; i < d->share_count; i++) {
+            if (strcmp(d->shares[i].name, name) == 0) { found = i; break; }
+        }
+        if (found < 0) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
+        n = inode_get_or_add(d, found, "");
+    } else {
+        char full[1024];
+        join_path(parent->path, name, full, sizeof(full));
+        n = inode_get_or_add(d, parent->share_idx, full);
+    }
+
     int rc = refresh_inode_stat(d, n);
     if (rc < 0) { fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(rc)); return; }
 
@@ -245,17 +316,54 @@ static void handle_opendir(struct smb_daemon *d, const struct fuse_in_header *ih
     }
     if (slot < 0) { fuse_reply_err(d->fuse_fd, ih->unique, EMFILE); return; }
 
-    struct smb2dir *sdir = smb2_opendir(d->smb2, dir_n->path);
-    if (!sdir) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
-
     struct smb_dh *dh = &d->dhs[slot];
     memset(dh, 0, sizeof(*dh));
     dh->used = 1;
 
+    /* Virtual server root: return all discovered shares as directories */
+    if (dir_n->share_idx < 0) {
+        int cap = d->share_count + 2;
+        dh->entries = malloc((size_t)cap * sizeof(*dh->entries));
+        if (!dh->entries) {
+            dh->used = 0;
+            fuse_reply_err(d->fuse_fd, ih->unique, ENOMEM);
+            return;
+        }
+        dh->entries[dh->count++] = (struct smb_dirent_item){ .ino = 1, .type = DT_DIR, .name = "." };
+        dh->entries[dh->count++] = (struct smb_dirent_item){ .ino = 1, .type = DT_DIR, .name = ".." };
+        for (int i = 0; i < d->share_count; i++) {
+            struct smb_inode *sn = inode_get_or_add(d, i, "");
+            refresh_inode_stat(d, sn);
+            struct smb_dirent_item *it = &dh->entries[dh->count++];
+            it->ino = sn->ino;
+            it->type = DT_DIR;
+            snprintf(it->name, sizeof(it->name), "%s", d->shares[i].name);
+        }
+        struct fuse_open_out out;
+        memset(&out, 0, sizeof(out));
+        out.fh = (uint64_t)(slot + 1);
+        fuse_reply_buf(d->fuse_fd, ih->unique, &out, sizeof(out));
+        return;
+    }
+
+    struct smb2_context *smb2 = get_share_ctx(d, dir_n->share_idx, NULL);
+    if (!smb2) {
+        dh->used = 0;
+        fuse_reply_err(d->fuse_fd, ih->unique, EIO);
+        return;
+    }
+
+    struct smb2dir *sdir = smb2_opendir(smb2, dir_n->path);
+    if (!sdir) {
+        dh->used = 0;
+        fuse_reply_err(d->fuse_fd, ih->unique, EIO);
+        return;
+    }
+
     int cap = 64;
     dh->entries = malloc((size_t)cap * sizeof(*dh->entries));
     if (!dh->entries) {
-        smb2_closedir(d->smb2, sdir);
+        smb2_closedir(smb2, sdir);
         dh->used = 0;
         fuse_reply_err(d->fuse_fd, ih->unique, ENOMEM);
         return;
@@ -263,7 +371,7 @@ static void handle_opendir(struct smb_daemon *d, const struct fuse_in_header *ih
 
     int64_t now = mono_ms();
     struct smb2dirent *ent;
-    while ((ent = smb2_readdir(d->smb2, sdir)) != NULL) {
+    while ((ent = smb2_readdir(smb2, sdir)) != NULL) {
         if (dh->count >= cap) {
             cap *= 2;
             struct smb_dirent_item *ne = realloc(dh->entries, (size_t)cap * sizeof(*ne));
@@ -279,15 +387,14 @@ static void handle_opendir(struct smb_daemon *d, const struct fuse_in_header *ih
         } else {
             char cpath[1024];
             join_path(dir_n->path, ent->name, cpath, sizeof(cpath));
-            struct smb_inode *cn = inode_get_or_add(d, cpath);
-            /* Populate stat cache directly from QueryDirectory — zero extra stat RPCs! */
+            struct smb_inode *cn = inode_get_or_add(d, dir_n->share_idx, cpath);
             cn->st = ent->st;
             cn->cached_at = now;
             cn->valid = 1;
             it->ino = cn->ino;
         }
     }
-    smb2_closedir(d->smb2, sdir);
+    smb2_closedir(smb2, sdir);
 
     struct fuse_open_out out;
     memset(&out, 0, sizeof(out));
@@ -339,14 +446,16 @@ static void handle_releasedir(struct smb_daemon *d, const struct fuse_in_header 
     fuse_reply_buf(d->fuse_fd, ih->unique, NULL, 0);
 }
 
-static int alloc_fh_slot(struct smb_daemon *d, struct smb2fh *sfh, uint64_t ino) {
+static int alloc_fh_slot(struct smb_daemon *d, int share_idx, struct smb2fh *sfh,
+                         uint64_t ino, uint32_t max_read) {
     for (int i = 0; i < SMB_FH_MAX; i++) {
         if (!d->fhs[i].used) {
             memset(&d->fhs[i], 0, sizeof(d->fhs[i]));
             d->fhs[i].used = 1;
+            d->fhs[i].share_idx = share_idx;
             d->fhs[i].fh = sfh;
             d->fhs[i].ino = ino;
-            d->fhs[i].ra_cap = d->max_read < SMB_READAHEAD_SIZE ? d->max_read : SMB_READAHEAD_SIZE;
+            d->fhs[i].ra_cap = max_read < SMB_READAHEAD_SIZE ? max_read : SMB_READAHEAD_SIZE;
             if (d->fhs[i].ra_cap < 65536) d->fhs[i].ra_cap = 65536;
             d->fhs[i].ra_buf = malloc(d->fhs[i].ra_cap);
             return i;
@@ -358,18 +467,22 @@ static int alloc_fh_slot(struct smb_daemon *d, struct smb2fh *sfh, uint64_t ino)
 static void handle_open(struct smb_daemon *d, const struct fuse_in_header *ih, const void *arg) {
     const struct fuse_open_in *in = arg;
     struct smb_inode *n = inode_by_ino(d, ih->nodeid);
-    if (!n) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
+    if (!n || n->share_idx < 0) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
+
+    uint32_t max_read = 65536;
+    struct smb2_context *smb2 = get_share_ctx(d, n->share_idx, &max_read);
+    if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
 
     int acc = in->flags & O_ACCMODE;
     int flags = (acc == O_WRONLY) ? O_WRONLY : (acc == O_RDWR) ? O_RDWR : O_RDONLY;
     if (in->flags & O_TRUNC) flags |= O_TRUNC;
 
-    struct smb2fh *sfh = smb2_open(d->smb2, n->path, flags);
+    struct smb2fh *sfh = smb2_open(smb2, n->path, flags);
     if (!sfh) { fuse_reply_err(d->fuse_fd, ih->unique, EACCES); return; }
 
-    int slot = alloc_fh_slot(d, sfh, n->ino);
+    int slot = alloc_fh_slot(d, n->share_idx, sfh, n->ino, max_read);
     if (slot < 0) {
-        smb2_close(d->smb2, sfh);
+        smb2_close(smb2, sfh);
         fuse_reply_err(d->fuse_fd, ih->unique, EMFILE);
         return;
     }
@@ -384,20 +497,24 @@ static void handle_create(struct smb_daemon *d, const struct fuse_in_header *ih,
     const struct fuse_create_in *in = arg;
     const char *name = (const char *)(in + 1);
     struct smb_inode *parent = inode_by_ino(d, ih->nodeid);
-    if (!parent) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
+    if (!parent || parent->share_idx < 0) { fuse_reply_err(d->fuse_fd, ih->unique, EROFS); return; }
+
+    uint32_t max_read = 65536;
+    struct smb2_context *smb2 = get_share_ctx(d, parent->share_idx, &max_read);
+    if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
 
     char full[1024];
     join_path(parent->path, name, full, sizeof(full));
-    struct smb2fh *sfh = smb2_open(d->smb2, full, O_CREAT | O_RDWR | O_TRUNC);
+    struct smb2fh *sfh = smb2_open(smb2, full, O_CREAT | O_RDWR | O_TRUNC);
     if (!sfh) { fuse_reply_err(d->fuse_fd, ih->unique, EACCES); return; }
 
-    struct smb_inode *n = inode_get_or_add(d, full);
+    struct smb_inode *n = inode_get_or_add(d, parent->share_idx, full);
     n->valid = 0;
     refresh_inode_stat(d, n);
 
-    int slot = alloc_fh_slot(d, sfh, n->ino);
+    int slot = alloc_fh_slot(d, parent->share_idx, sfh, n->ino, max_read);
     if (slot < 0) {
-        smb2_close(d->smb2, sfh);
+        smb2_close(smb2, sfh);
         fuse_reply_err(d->fuse_fd, ih->unique, EMFILE);
         return;
     }
@@ -424,10 +541,13 @@ static void handle_read(struct smb_daemon *d, const struct fuse_in_header *ih, c
         return;
     }
     struct smb_fh *f = &d->fhs[slot];
+    struct smb2_context *smb2 = get_share_ctx(d, f->share_idx, NULL);
+    if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
+
     uint64_t off = in->offset;
     uint32_t req = in->size;
 
-    /* Fast path: serve from 1 MB read-ahead buffer in RAM */
+    /* Fast path: serve from 1 MB RAM read-ahead buffer */
     if (f->ra_buf && f->ra_len > 0 && off >= f->ra_off && off < f->ra_off + f->ra_len) {
         size_t delta = (size_t)(off - f->ra_off);
         size_t avail = f->ra_len - delta;
@@ -438,10 +558,9 @@ static void handle_read(struct smb_daemon *d, const struct fuse_in_header *ih, c
         }
     }
 
-    /* Cache miss: refill read-ahead buffer with one large SMB2 READ */
     if (f->ra_buf) {
         uint32_t fetch = (uint32_t)f->ra_cap;
-        int n = smb2_pread(d->smb2, f->fh, f->ra_buf, fetch, off);
+        int n = smb2_pread(smb2, f->fh, f->ra_buf, fetch, off);
         if (n < 0) {
             fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(n));
             return;
@@ -453,10 +572,9 @@ static void handle_read(struct smb_daemon *d, const struct fuse_in_header *ih, c
         return;
     }
 
-    /* Fallback if ra_buf allocation failed */
     uint8_t *tmp = malloc(req);
     if (!tmp) { fuse_reply_err(d->fuse_fd, ih->unique, ENOMEM); return; }
-    int n = smb2_pread(d->smb2, f->fh, tmp, req, off);
+    int n = smb2_pread(smb2, f->fh, tmp, req, off);
     if (n < 0) fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(n));
     else fuse_reply_buf(d->fuse_fd, ih->unique, tmp, (size_t)n);
     free(tmp);
@@ -471,8 +589,11 @@ static void handle_write(struct smb_daemon *d, const struct fuse_in_header *ih, 
         return;
     }
     struct smb_fh *f = &d->fhs[slot];
-    f->ra_len = 0; /* invalidate read-ahead on write */
-    int n = smb2_pwrite(d->smb2, f->fh, data, in->size, in->offset);
+    struct smb2_context *smb2 = get_share_ctx(d, f->share_idx, NULL);
+    if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
+
+    f->ra_len = 0;
+    int n = smb2_pwrite(smb2, f->fh, data, in->size, in->offset);
     if (n < 0) {
         fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(n));
         return;
@@ -490,7 +611,8 @@ static void handle_release(struct smb_daemon *d, const struct fuse_in_header *ih
     const struct fuse_release_in *in = arg;
     int slot = (int)in->fh - 1;
     if (slot >= 0 && slot < SMB_FH_MAX && d->fhs[slot].used) {
-        if (d->fhs[slot].fh) smb2_close(d->smb2, d->fhs[slot].fh);
+        struct smb2_context *smb2 = get_share_ctx(d, d->fhs[slot].share_idx, NULL);
+        if (smb2 && d->fhs[slot].fh) smb2_close(smb2, d->fhs[slot].fh);
         free(d->fhs[slot].ra_buf);
         memset(&d->fhs[slot], 0, sizeof(d->fhs[slot]));
     }
@@ -501,8 +623,10 @@ static void handle_setattr(struct smb_daemon *d, const struct fuse_in_header *ih
     const struct fuse_setattr_in *in = arg;
     struct smb_inode *n = inode_by_ino(d, ih->nodeid);
     if (!n) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
-    if (in->valid & FATTR_SIZE) {
-        int rc = smb2_truncate(d->smb2, n->path, in->size);
+    if ((in->valid & FATTR_SIZE) && n->share_idx >= 0) {
+        struct smb2_context *smb2 = get_share_ctx(d, n->share_idx, NULL);
+        if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
+        int rc = smb2_truncate(smb2, n->path, in->size);
         if (rc < 0) { fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(rc)); return; }
         n->valid = 0;
     }
@@ -519,12 +643,15 @@ static void handle_mkdir(struct smb_daemon *d, const struct fuse_in_header *ih, 
     const struct fuse_mkdir_in *in = arg;
     const char *name = (const char *)(in + 1);
     struct smb_inode *parent = inode_by_ino(d, ih->nodeid);
-    if (!parent) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
+    if (!parent || parent->share_idx < 0) { fuse_reply_err(d->fuse_fd, ih->unique, EROFS); return; }
+    struct smb2_context *smb2 = get_share_ctx(d, parent->share_idx, NULL);
+    if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
+
     char full[1024];
     join_path(parent->path, name, full, sizeof(full));
-    int rc = smb2_mkdir(d->smb2, full);
+    int rc = smb2_mkdir(smb2, full);
     if (rc < 0) { fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(rc)); return; }
-    struct smb_inode *n = inode_get_or_add(d, full);
+    struct smb_inode *n = inode_get_or_add(d, parent->share_idx, full);
     n->valid = 0;
     refresh_inode_stat(d, n);
     struct fuse_entry_out out;
@@ -540,12 +667,15 @@ static void handle_mkdir(struct smb_daemon *d, const struct fuse_in_header *ih, 
 static void handle_unlink_or_rmdir(struct smb_daemon *d, const struct fuse_in_header *ih,
                                    const char *name, int is_dir) {
     struct smb_inode *parent = inode_by_ino(d, ih->nodeid);
-    if (!parent) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
+    if (!parent || parent->share_idx < 0) { fuse_reply_err(d->fuse_fd, ih->unique, EROFS); return; }
+    struct smb2_context *smb2 = get_share_ctx(d, parent->share_idx, NULL);
+    if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
+
     char full[1024];
     join_path(parent->path, name, full, sizeof(full));
-    int rc = is_dir ? smb2_rmdir(d->smb2, full) : smb2_unlink(d->smb2, full);
+    int rc = is_dir ? smb2_rmdir(smb2, full) : smb2_unlink(smb2, full);
     if (rc < 0) { fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(rc)); return; }
-    inode_invalidate_path(d, full);
+    inode_invalidate_path(d, parent->share_idx, full);
     fuse_reply_buf(d->fuse_fd, ih->unique, NULL, 0);
 }
 
@@ -555,32 +685,43 @@ static void handle_rename(struct smb_daemon *d, const struct fuse_in_header *ih,
     const char *newname = oldname + strlen(oldname) + 1;
     struct smb_inode *oldp = inode_by_ino(d, ih->nodeid);
     struct smb_inode *newp = inode_by_ino(d, in->newdir);
-    if (!oldp || !newp) { fuse_reply_err(d->fuse_fd, ih->unique, ENOENT); return; }
+    if (!oldp || !newp || oldp->share_idx < 0 || newp->share_idx < 0) {
+        fuse_reply_err(d->fuse_fd, ih->unique, EROFS);
+        return;
+    }
+    if (oldp->share_idx != newp->share_idx) {
+        /* Cross-share move: return EXDEV so fs_move falls back to copy+delete */
+        fuse_reply_err(d->fuse_fd, ih->unique, EXDEV);
+        return;
+    }
+    struct smb2_context *smb2 = get_share_ctx(d, oldp->share_idx, NULL);
+    if (!smb2) { fuse_reply_err(d->fuse_fd, ih->unique, EIO); return; }
+
     char oldfull[1024], newfull[1024];
     join_path(oldp->path, oldname, oldfull, sizeof(oldfull));
     join_path(newp->path, newname, newfull, sizeof(newfull));
-    int rc = smb2_rename(d->smb2, oldfull, newfull);
+    int rc = smb2_rename(smb2, oldfull, newfull);
     if (rc < 0) { fuse_reply_err(d->fuse_fd, ih->unique, smb_err_to_errno(rc)); return; }
-    inode_invalidate_path(d, oldfull);
-    inode_invalidate_path(d, newfull);
+    inode_invalidate_path(d, oldp->share_idx, oldfull);
+    inode_invalidate_path(d, newp->share_idx, newfull);
     fuse_reply_buf(d->fuse_fd, ih->unique, NULL, 0);
 }
 
 static void handle_statfs(struct smb_daemon *d, const struct fuse_in_header *ih) {
     struct fuse_statfs_out out;
     memset(&out, 0, sizeof(out));
-    struct smb2_statvfs vfs;
-    if (smb2_statvfs(d->smb2, "", &vfs) == 0) {
-        out.st.blocks = vfs.f_blocks;
-        out.st.bfree = vfs.f_bfree;
-        out.st.bavail = vfs.f_bavail;
-        out.st.bsize = vfs.f_bsize ? vfs.f_bsize : 65536;
-        out.st.namelen = 255;
-        out.st.frsize = vfs.f_frsize ? vfs.f_frsize : 65536;
-    } else {
-        out.st.bsize = 65536;
-        out.st.namelen = 255;
-        out.st.frsize = 65536;
+    out.st.bsize = 65536;
+    out.st.namelen = 255;
+    out.st.frsize = 65536;
+    if (!d->root_mode && d->share_count > 0 && d->shares[0].smb2) {
+        struct smb2_statvfs vfs;
+        if (smb2_statvfs(d->shares[0].smb2, "", &vfs) == 0) {
+            out.st.blocks = vfs.f_blocks;
+            out.st.bfree = vfs.f_bfree;
+            out.st.bavail = vfs.f_bavail;
+            if (vfs.f_bsize) out.st.bsize = vfs.f_bsize;
+            if (vfs.f_frsize) out.st.frsize = vfs.f_frsize;
+        }
     }
     fuse_reply_buf(d->fuse_fd, ih->unique, &out, sizeof(out));
 }
@@ -593,7 +734,7 @@ static void run_fuse_loop(struct smb_daemon *d) {
         ssize_t n = read(d->fuse_fd, buf, SMB_FUSE_BUF_SIZE);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN) continue;
-            if (errno == ENODEV) break; /* unmounted */
+            if (errno == ENODEV) break;
             break;
         }
         if (n < (ssize_t)sizeof(struct fuse_in_header)) continue;
@@ -626,7 +767,6 @@ static void run_fuse_loop(struct smb_daemon *d) {
                 fuse_reply_buf(d->fuse_fd, ih->unique, NULL, 0);
                 break;
             case FUSE_FORGET:
-                /* no reply for FORGET */
                 break;
             case FUSE_DESTROY:
                 fuse_reply_buf(d->fuse_fd, ih->unique, NULL, 0);
@@ -663,7 +803,6 @@ int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
         return -1;
     }
     if (pid == 0) {
-        /* Double-fork so daemon is reparented to init and never becomes a zombie */
         close(pfd[0]);
         setsid();
         pid_t grand = fork();
@@ -679,35 +818,69 @@ int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
             if (devnull > 2) close(devnull);
         }
 
-        struct smb2_context *smb2 = smb2_init_context();
-        if (!smb2) report_and_exit(pfd[1], 0, "smb2_init_context failed");
-
-        smb2_set_security_mode(smb2, SMB2_NEGOTIATE_SIGNING_ENABLED);
-        if (cfg->domain[0]) smb2_set_domain(smb2, cfg->domain);
-        if (cfg->user[0]) {
-            smb2_set_user(smb2, cfg->user);
-            smb2_set_password(smb2, cfg->password);
-        } else {
-            smb2_set_user(smb2, "Guest");
-            smb2_set_password(smb2, "");
-        }
+        struct smb_daemon *d = calloc(1, sizeof(*d));
+        d->cfg = *cfg;
 
         const char *share = cfg->export_path;
         while (*share == '/') share++;
 
-        if (smb2_connect_share(smb2, cfg->server, share, NULL) < 0) {
-            char msg[240];
-            snprintf(msg, sizeof(msg), "%s", smb2_get_error(smb2));
-            smb2_destroy_context(smb2);
-            report_and_exit(pfd[1], 0, msg);
+        char msg[240] = "";
+        if (!share[0]) {
+            /* Root mode (EXPORT=/): enumerate all disk shares on the SMB server */
+            d->root_mode = 1;
+            struct smb2_context *ipc = connect_share_ctx(cfg, "IPC$", msg, sizeof(msg));
+            if (!ipc) {
+                free(d);
+                report_and_exit(pfd[1], 0, msg);
+            }
+            struct smb2_share_enum_reply *rep = smb2_share_enum_sync(ipc, SMB2_SHARE_INFO_1);
+            if (!rep) {
+                snprintf(msg, sizeof(msg), "%s", smb2_get_error(ipc));
+                smb2_disconnect_share(ipc);
+                smb2_destroy_context(ipc);
+                free(d);
+                report_and_exit(pfd[1], 0, msg);
+            }
+            for (uint32_t i = 0; i < rep->entries_read && d->share_count < SMB_SHARE_MAX; i++) {
+                const char *sn = rep->share_info.info_1[i].netname;
+                uint32_t stype = rep->share_info.info_1[i].type;
+                if (!sn || !sn[0]) continue;
+                size_t slen = strlen(sn);
+                if (sn[slen - 1] == '$') continue;
+                if ((stype & 0x0fffffffu) != 0) continue; /* STYPE_DISKTREE */
+                snprintf(d->shares[d->share_count++].name, sizeof(d->shares[0].name), "%s", sn);
+            }
+            smb2_free_data(ipc, rep);
+            smb2_disconnect_share(ipc);
+            smb2_destroy_context(ipc);
+            if (d->share_count == 0) {
+                free(d);
+                report_and_exit(pfd[1], 0, "No visible SMB shares found on server");
+            }
+        } else {
+            /* Single share mode */
+            d->root_mode = 0;
+            snprintf(d->shares[0].name, sizeof(d->shares[0].name), "%s", share);
+            d->shares[0].smb2 = connect_share_ctx(cfg, share, msg, sizeof(msg));
+            if (!d->shares[0].smb2) {
+                free(d);
+                report_and_exit(pfd[1], 0, msg);
+            }
+            d->shares[0].max_read = smb2_get_max_read_size(d->shares[0].smb2);
+            if (d->shares[0].max_read < 65536) d->shares[0].max_read = 65536;
+            d->share_count = 1;
         }
 
         int ffd = open("/dev/fuse", O_RDWR);
         if (ffd < 0) {
-            char msg[128];
             snprintf(msg, sizeof(msg), "open /dev/fuse: %s", strerror(errno));
-            smb2_disconnect_share(smb2);
-            smb2_destroy_context(smb2);
+            for (int i = 0; i < d->share_count; i++) {
+                if (d->shares[i].smb2) {
+                    smb2_disconnect_share(d->shares[i].smb2);
+                    smb2_destroy_context(d->shares[i].smb2);
+                }
+            }
+            free(d);
             report_and_exit(pfd[1], 0, msg);
         }
 
@@ -715,22 +888,27 @@ int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
         snprintf(mopts, sizeof(mopts),
                  "fd=%d,rootmode=40000,user_id=0,group_id=0,max_read=131072", ffd);
         if (mount("smb2", cfg->mountpoint, "fuse.smb2", MS_NODEV | MS_NOSUID, mopts) != 0) {
-            char msg[160];
             snprintf(msg, sizeof(msg), "mount fuse.smb2: %s", strerror(errno));
             close(ffd);
-            smb2_disconnect_share(smb2);
-            smb2_destroy_context(smb2);
+            for (int i = 0; i < d->share_count; i++) {
+                if (d->shares[i].smb2) {
+                    smb2_disconnect_share(d->shares[i].smb2);
+                    smb2_destroy_context(d->shares[i].smb2);
+                }
+            }
+            free(d);
             report_and_exit(pfd[1], 0, msg);
         }
 
-        struct smb_daemon *d = calloc(1, sizeof(*d));
-        d->smb2 = smb2;
         d->fuse_fd = ffd;
-        d->max_read = smb2_get_max_read_size(smb2);
-        if (d->max_read < 65536) d->max_read = 65536;
         d->inodes = calloc(SMB_INODE_MAX, sizeof(*d->inodes));
-        /* Root inode = 1, path = "" */
-        inode_get_or_add(d, "");
+        /* Root inode = 1: virtual root (-1) in root_mode, or share 0 in single-share mode */
+        inode_get_or_add(d, d->root_mode ? -1 : 0, "");
+        if (d->root_mode) {
+            for (int i = 0; i < d->share_count; i++) {
+                inode_get_or_add(d, i, "");
+            }
+        }
 
         report_and_exit(pfd[1], 1, "OK");
 
@@ -738,22 +916,26 @@ int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
 
         for (int i = 0; i < SMB_FH_MAX; i++) {
             if (d->fhs[i].used) {
-                if (d->fhs[i].fh) smb2_close(smb2, d->fhs[i].fh);
+                struct smb2_context *s = (d->fhs[i].share_idx >= 0) ? d->shares[d->fhs[i].share_idx].smb2 : NULL;
+                if (s && d->fhs[i].fh) smb2_close(s, d->fhs[i].fh);
                 free(d->fhs[i].ra_buf);
             }
         }
         for (int i = 0; i < SMB_DH_MAX; i++) {
             if (d->dhs[i].used) free(d->dhs[i].entries);
         }
+        for (int i = 0; i < d->share_count; i++) {
+            if (d->shares[i].smb2) {
+                smb2_disconnect_share(d->shares[i].smb2);
+                smb2_destroy_context(d->shares[i].smb2);
+            }
+        }
         free(d->inodes);
         free(d);
         close(ffd);
-        smb2_disconnect_share(smb2);
-        smb2_destroy_context(smb2);
         _exit(0);
     }
 
-    /* Parent: reap intermediate child and wait for daemon status (up to 12s) */
     close(pfd[1]);
     (void)waitpid(pid, NULL, 0);
 
@@ -786,7 +968,6 @@ int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
 
 #else
 #include <stdio.h>
-/* Host macOS stub for unit tests */
 int smb_fuse_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
     (void)cfg;
     if (err && err_cap) snprintf(err, err_cap, "FUSE SMB is only available on Linux/glasses");
