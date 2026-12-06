@@ -13,7 +13,60 @@ enum {
     VISIBLE_ROWS = 14,
     FOOTER_Y = 930,
     FOOTER_H = 82,
+    NAME_MAX_CHARS = 54,
+    MARQUEE_PAUSE_START_MS = 1000,
+    MARQUEE_STEP_MS = 180,
+    MARQUEE_PAUSE_END_MS = 1200,
 };
+
+static int utf8_char_count(const char *s) {
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if ((*p & 0xc0) != 0x80) n++;
+    }
+    return n;
+}
+
+static const char *utf8_advance(const char *s, int chars) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p && chars > 0) {
+        p++;
+        while (*p && ((*p & 0xc0) == 0x80)) p++;
+        chars--;
+    }
+    return (const char *)p;
+}
+
+/* Copy at most max_chars UTF-8 codepoints, appending "..." if truncated */
+static void utf8_trunc_ellipsis(const char *src, char *dst, size_t cap, int max_chars) {
+    if (utf8_char_count(src) <= max_chars) {
+        snprintf(dst, cap, "%s", src);
+        return;
+    }
+    int keep = max_chars > 3 ? max_chars - 3 : 0;
+    const char *end = utf8_advance(src, keep);
+    size_t bytes = (size_t)(end - src);
+    if (bytes + 4 > cap) bytes = cap > 4 ? cap - 4 : 0;
+    memcpy(dst, src, bytes);
+    memcpy(dst + bytes, "...", 4);
+}
+
+int ui_selected_overflow(const struct ui_state *st) {
+    if (!st || st->list.count <= 0 || st->cursor < 0 || st->cursor >= st->list.count) return 0;
+    int len = utf8_char_count(st->list.items[st->cursor].name);
+    return len > NAME_MAX_CHARS ? len - NAME_MAX_CHARS : 0;
+}
+
+int ui_calc_marquee_offset(int overflow, int64_t elapsed_ms) {
+    if (overflow <= 0 || elapsed_ms < MARQUEE_PAUSE_START_MS) return 0;
+    int64_t scroll_ms = (int64_t)overflow * MARQUEE_STEP_MS;
+    int64_t cycle_ms = MARQUEE_PAUSE_START_MS + scroll_ms + MARQUEE_PAUSE_END_MS;
+    int64_t t = elapsed_ms % cycle_ms;
+    if (t < MARQUEE_PAUSE_START_MS) return 0;
+    t -= MARQUEE_PAUSE_START_MS;
+    int step = (int)(t / MARQUEE_STEP_MS);
+    return step > overflow ? overflow : step;
+}
 
 static void draw_rect_border(struct osd *d, int x, int y, int w, int h, int r, int g, int b) {
     osd_box(d, x, y, w, 2, r, g, b);
@@ -90,8 +143,23 @@ void ui_draw_browser(struct osd *d, const struct ui_state *st) {
             }
             osd_text(d, MARGIN_X + 22, ry + 9, tag, 2, 6);
 
-            /* Name */
-            osd_text(d, MARGIN_X + 118, ry + 9, e->name, 2, 54);
+            /* Name (marquee for selected long filename, ellipsis for others) */
+            if (idx == st->cursor) {
+                int overflow = utf8_char_count(e->name) - NAME_MAX_CHARS;
+                if (overflow > 0) {
+                    int off = st->marquee_offset;
+                    if (off < 0) off = 0;
+                    if (off > overflow) off = overflow;
+                    const char *slice = utf8_advance(e->name, off);
+                    osd_text(d, MARGIN_X + 118, ry + 9, slice, 2, NAME_MAX_CHARS);
+                } else {
+                    osd_text(d, MARGIN_X + 118, ry + 9, e->name, 2, NAME_MAX_CHARS);
+                }
+            } else {
+                char short_name[320];
+                utf8_trunc_ellipsis(e->name, short_name, sizeof(short_name), NAME_MAX_CHARS);
+                osd_text(d, MARGIN_X + 118, ry + 9, short_name, 2, NAME_MAX_CHARS);
+            }
 
             /* Size + Date on right */
             if (!e->is_parent) {

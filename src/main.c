@@ -692,20 +692,41 @@ int main(int argc, char **argv) {
 
     fm_log("started in %s (sort=%d, nfs_mounted=%d)", st.cwd, (int)st.settings.sort, st.nfs_mounted);
 
-    while (!g_quit) {
-        ui_draw_browser(&g_osd, &st);
-        osd_present(&g_osd);
+    int64_t marquee_start = now_ms();
+    int dirty = 1;
 
-        int ev = next_event(500);
+    while (!g_quit) {
+        int overflow = ui_selected_overflow(&st);
+        int new_off = ui_calc_marquee_offset(overflow, now_ms() - marquee_start);
+        if (new_off != st.marquee_offset) {
+            st.marquee_offset = new_off;
+            dirty = 1;
+        }
+        if (dirty) {
+            ui_draw_browser(&g_osd, &st);
+            osd_present(&g_osd);
+            dirty = 0;
+        }
+
+        int ev = next_event(overflow > 0 ? 90 : 500);
         if (ev == EV_IDLE) break;
+        if (ev == EV_NONE) continue;
+
+        dirty = 1;
         if (ev == EV_UP && st.list.count > 0) {
             st.cursor = (st.cursor + st.list.count - 1) % st.list.count;
             clamp_scroll(&st);
+            st.marquee_offset = 0;
+            marquee_start = now_ms();
         } else if (ev == EV_DOWN && st.list.count > 0) {
             st.cursor = (st.cursor + 1) % st.list.count;
             clamp_scroll(&st);
+            st.marquee_offset = 0;
+            marquee_start = now_ms();
         } else if (ev == EV_CTX_MENU) {
             run_context_menu(&st);
+            st.marquee_offset = 0;
+            marquee_start = now_ms();
         } else if (ev == EV_BACK) {
             if (strcmp(st.cwd, "/") != 0) {
                 char prev_name[256] = "";
@@ -717,6 +738,8 @@ int main(int argc, char **argv) {
                 if (psl == parent) parent[1] = '\0';
                 else if (psl) *psl = '\0';
                 load_dir(&st, parent, prev_name);
+                st.marquee_offset = 0;
+                marquee_start = now_ms();
             }
         } else if (ev == EV_OK && st.list.count > 0) {
             struct fs_entry sel = st.list.items[st.cursor];
@@ -727,6 +750,8 @@ int main(int argc, char **argv) {
                     if (sl && sl[1]) snprintf(prev_name, sizeof(prev_name), "%s", sl + 1);
                 }
                 load_dir(&st, sel.path, prev_name);
+                st.marquee_offset = 0;
+                marquee_start = now_ms();
             } else {
                 /* Smart short probe before opening in player */
                 ui_draw_browser(&g_osd, &st);
@@ -742,6 +767,8 @@ int main(int argc, char **argv) {
                     fm_log("probe REJECT (%s): %s", pr.reason, sel.path);
                     show_notice(&st, "Формат не поддерживается", pr.reason, 1, 3200);
                 }
+                st.marquee_offset = 0;
+                marquee_start = now_ms();
             }
         }
     }
