@@ -983,7 +983,6 @@ int main(int argc, char **argv) {
         pilot_continue();
         return 1;
     }
-    g_rcfd = rc_udp_open();
 
     struct ui_state st;
     memset(&st, 0, sizeof(st));
