@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "nfs.h"
+#include "smb_fuse.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -12,6 +13,12 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+int nfs_is_smb(const struct nfs_config *cfg) {
+    if (!cfg) return 0;
+    return !strcasecmp(cfg->proto, "smb") || !strcasecmp(cfg->proto, "smb2") ||
+           !strcasecmp(cfg->proto, "smb3") || !strcasecmp(cfg->proto, "cifs");
+}
 
 static void trim_inplace(char *s) {
     char *p = s;
@@ -77,6 +84,7 @@ int nfs_load_config(const char *conf_path, struct nfs_config *cfg, char *err, si
         else if (!strcasecmp(key, "MOUNTPOINT") || !strcasecmp(key, "MOUNT")) snprintf(cfg->mountpoint, sizeof(cfg->mountpoint), "%s", val);
         else if (!strcasecmp(key, "VERSION") || !strcasecmp(key, "VERS")) snprintf(cfg->version, sizeof(cfg->version), "%s", val);
         else if (!strcasecmp(key, "AUTH") || !strcasecmp(key, "SEC")) snprintf(cfg->auth, sizeof(cfg->auth), "%s", val);
+        else if (!strcasecmp(key, "DOMAIN") || !strcasecmp(key, "WORKGROUP")) snprintf(cfg->domain, sizeof(cfg->domain), "%s", val);
         else if (!strcasecmp(key, "USER") || !strcasecmp(key, "USERNAME")) snprintf(cfg->user, sizeof(cfg->user), "%s", val);
         else if (!strcasecmp(key, "PASS") || !strcasecmp(key, "PASSWORD")) snprintf(cfg->password, sizeof(cfg->password), "%s", val);
         else if (!strcasecmp(key, "UID")) snprintf(cfg->uid, sizeof(cfg->uid), "%s", val);
@@ -283,6 +291,9 @@ int nfs_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
     if (mkdir_p(cfg->mountpoint) != 0) {
         if (err && err_cap) snprintf(err, err_cap, "mkdir %s: %s", cfg->mountpoint, strerror(errno));
         return -1;
+    }
+    if (nfs_is_smb(cfg)) {
+        return smb_fuse_mount(cfg, err, err_cap);
     }
     if (do_mount_once(cfg, 1, err, err_cap) == 0) return 0;
 

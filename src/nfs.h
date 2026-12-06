@@ -7,12 +7,13 @@
 #define DEFAULT_NFS_MOUNTPOINT "/mnt/nfs"
 
 struct nfs_config {
-    char proto[16];       /* "nfs" (default) or "cifs" */
+    char proto[16];       /* "nfs" (default) or "smb" / "cifs" */
     char server[256];     /* e.g. 192.168.0.205 */
     char export_path[512];/* e.g. /Multimedia */
     char mountpoint[512]; /* e.g. /mnt/nfs */
     char version[16];     /* e.g. 3 or 4 */
     char auth[32];        /* e.g. sys, krb5, krb5i, krb5p, none */
+    char domain[128];     /* optional SMB domain / workgroup */
     char user[128];       /* optional username */
     char password[128];   /* optional password */
     char uid[32];         /* optional uid */
@@ -20,6 +21,8 @@ struct nfs_config {
     char options[512];    /* extra mount -o options */
     int loaded;           /* 1 if file existed and had server + export */
 };
+
+int nfs_is_smb(const struct nfs_config *cfg);
 
 /* Load NFS connection config from conf_path (separate file). Returns 0 on success. */
 int nfs_load_config(const char *conf_path, struct nfs_config *cfg, char *err, size_t err_cap);

@@ -101,13 +101,17 @@ void ui_draw_browser(struct osd *d, const struct ui_state *st) {
     shorten_left(st->cwd, path_disp, sizeof(path_disp), 62);
     osd_text(d, MARGIN_X + 24, HEADER_Y + 58, path_disp, 2, 64);
 
-    /* Right side of header: NFS badge + Sort mode */
+    /* Right side of header: NFS/SMB badge + Sort mode */
+    const char *pbadge = nfs_is_smb(&st->nfs_cfg) ? "SMB" : "NFS";
+    char badge[32];
     if (st->nfs_mounted) {
+        snprintf(badge, sizeof(badge), "%s: СМОНТИР.", pbadge);
         osd_box(d, MARGIN_X + CONTENT_W - 230, HEADER_Y + 12, 208, 34, 24, 96, 54);
-        osd_text(d, MARGIN_X + CONTENT_W - 216, HEADER_Y + 13, "NFS: СМОНТИР.", 2, 16);
+        osd_text(d, MARGIN_X + CONTENT_W - 216, HEADER_Y + 13, badge, 2, 16);
     } else {
+        snprintf(badge, sizeof(badge), "%s: ОТКЛ.", pbadge);
         osd_box(d, MARGIN_X + CONTENT_W - 230, HEADER_Y + 12, 208, 34, 48, 54, 68);
-        osd_text(d, MARGIN_X + CONTENT_W - 216, HEADER_Y + 13, "NFS: ОТКЛ.", 2, 16);
+        osd_text(d, MARGIN_X + CONTENT_W - 216, HEADER_Y + 13, badge, 2, 16);
     }
 
     char sort_info[80];
@@ -241,14 +245,14 @@ void ui_draw_settings(struct osd *d, const struct ui_state *st, int cursor) {
     osd_box(d, MARGIN_X, HEADER_Y, CONTENT_W, HEADER_H, 24, 30, 42);
     draw_rect_border(d, MARGIN_X, HEADER_Y, CONTENT_W, HEADER_H, 52, 66, 92);
     osd_text(d, MARGIN_X + 24, HEADER_Y + 14, "НАСТРОЙКИ ФАЙЛОВОГО МЕНЕДЖЕРА", 2, 40);
-    osd_text(d, MARGIN_X + 24, HEADER_Y + 58, "Конфиг NFS: /usrdata/opt/var/nfs.conf (автомонтирование отключено)", 2, 76);
+    osd_text(d, MARGIN_X + 24, HEADER_Y + 58, "Конфиг NFS/SMB: /usrdata/opt/var/nfs.conf (автомонтирование отключено)", 2, 76);
 
     char item0[96], item1[96], item2[96], item3[96], item4[96];
     snprintf(item0, sizeof(item0), "Сортировка по умолчанию: %s", sort_mode_label(st->settings.sort));
     snprintf(item1, sizeof(item1), "Запоминать позицию (80 файлов): %s", st->settings.remember_pos ? "Вкл" : "Выкл");
     snprintf(item2, sizeof(item2), "Показывать скрытые файлы: %s", st->settings.show_hidden ? "Да" : "Нет");
     snprintf(item3, sizeof(item3), "%s", st->nfs_mounted ? "Размонтировать том" : "Смонтировать том");
-    snprintf(item4, sizeof(item4), "Открыть том NFS (%s)", st->nfs_cfg.mountpoint);
+    snprintf(item4, sizeof(item4), "Открыть сетевой том (%s)", st->nfs_cfg.mountpoint);
 
     const char *labels[7] = {
         item0,
@@ -279,18 +283,23 @@ void ui_draw_settings(struct osd *d, const struct ui_state *st, int cursor) {
     osd_box(d, MARGIN_X, iy, CONTENT_W, 215, 20, 25, 34);
     draw_rect_border(d, MARGIN_X, iy, CONTENT_W, 215, 50, 64, 88);
 
-    osd_text(d, MARGIN_X + 28, iy + 18, "ПОДКЛЮЧЕНИЕ NFS (из отдельного файла):", 2, 50);
+    osd_text(d, MARGIN_X + 28, iy + 18, "СЕТЕВОЕ ПОДКЛЮЧЕНИЕ NFS / SMB (из отдельного файла):", 2, 56);
     if (st->nfs_cfg.loaded) {
         char l1[256], l2[256], l3[256];
-        snprintf(l1, sizeof(l1), "Сервер: %s:%s  (протокол: %s v%s)",
+        snprintf(l1, sizeof(l1), "Сервер: %s:%s  (протокол: %s)",
                  st->nfs_cfg.server, st->nfs_cfg.export_path,
-                 st->nfs_cfg.proto, st->nfs_cfg.version);
+                 nfs_is_smb(&st->nfs_cfg) ? "SMB2/3 FUSE" : st->nfs_cfg.proto);
         snprintf(l2, sizeof(l2), "Точка монтирования: %s   Статус: %s",
                  st->nfs_cfg.mountpoint, st->nfs_mounted ? "СМОНТИРОВАН" : "НЕ СМОНТИРОВАН");
-        snprintf(l3, sizeof(l3), "Авторизация: sec=%s%s%s",
-                 st->nfs_cfg.auth[0] ? st->nfs_cfg.auth : "sys",
-                 st->nfs_cfg.user[0] ? "  user=" : "",
-                 st->nfs_cfg.user[0] ? st->nfs_cfg.user : "");
+        if (nfs_is_smb(&st->nfs_cfg)) {
+            snprintf(l3, sizeof(l3), "Авторизация SMB: user=%s%s",
+                     st->nfs_cfg.user[0] ? st->nfs_cfg.user : "Guest",
+                     st->nfs_cfg.password[0] ? "  password=***" : "  (без пароля)");
+        } else {
+            snprintf(l3, sizeof(l3), "Авторизация NFS: sec=%s  vers=%s",
+                     st->nfs_cfg.auth[0] ? st->nfs_cfg.auth : "sys",
+                     st->nfs_cfg.version[0] ? st->nfs_cfg.version : "3");
+        }
         osd_text(d, MARGIN_X + 28, iy + 66, l1, 2, 92);
         osd_text(d, MARGIN_X + 28, iy + 110, l2, 2, 92);
         osd_text(d, MARGIN_X + 28, iy + 154, l3, 2, 92);
