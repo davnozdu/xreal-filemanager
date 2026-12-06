@@ -1,0 +1,28 @@
+# Подключение NFS для файлового менеджера XREAL One Pro
+# Положите этот файл в /usrdata/opt/var/nfs.conf на очках.
+# Автомонтирования нет: том подключается вручную в Настройках -> "Смонтировать том".
+
+# Протокол: nfs (по умолчанию) или cifs
+PROTO=nfs
+
+# Адрес сервера и экспортируемая папка
+SERVER=192.168.0.205
+EXPORT=/Multimedia
+
+# Локальная точка монтирования на очках
+MOUNTPOINT=/mnt/nfs
+
+# Версия NFS (3 или 4)
+VERSION=3
+
+# Авторизация NFS (sys, krb5, krb5i, krb5p, none)
+AUTH=sys
+
+# Учётные данные (при необходимости, например для авторизованных шар / CIFS)
+USER=
+PASSWORD=
+UID=
+GID=
+
+# Дополнительные опции mount -o
+OPTIONS=nolock,soft,timeo=30,retrans=2,tcp
