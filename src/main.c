@@ -1079,6 +1079,7 @@ int main(int argc, char **argv) {
     }
 
     fs_list_free(&st.list);
+    fm_log("exiting to launcher");
     /* Wait until temple buttons are released so the launcher menu does not receive
      * a stray press/release immediately upon reopening. */
     for (int i = 0; i < 40; i++) {
@@ -1086,9 +1087,11 @@ int main(int argc, char **argv) {
         usleep(25000);
     }
     reset_input_state();
+    alarm(3); /* guard against vendor binder/VO deadlock on close */
     screen_close();
     close(g_kfd);
     unlink(PID_FILE);
     pilot_continue();
-    return 0;
+    /* Use _exit() to bypass hanging vendor libdisplayservice/binder atexit destructors */
+    _exit(0);
 }
