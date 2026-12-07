@@ -38,6 +38,8 @@ enum {
     RC_MACRO_4X_X   = 0xFF02,
     RC_MACRO_SEEK_FWD  = 0xFF03,
     RC_MACRO_SEEK_BACK = 0xFF04,
+    RC_DPAD_UP         = 0xFF05,
+    RC_DPAD_DOWN       = 0xFF06,
     RC_CMD_SET_SEEK_STEP = 0xFF10,
 };
 
@@ -52,6 +54,16 @@ static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
 static int g_local_sock = -1;
 static struct sockaddr_in g_local_dst;
+
+static void forward_local(uint16_t code, uint16_t value) {
+    if (g_local_sock < 0) return;
+    struct rc_packet lp;
+    lp.magic = htonl(RC_MAGIC);
+    lp.code = htons(code);
+    lp.value = htons(value);
+    (void)sendto(g_local_sock, &lp, sizeof(lp), 0,
+                 (const struct sockaddr *)&g_local_dst, sizeof(g_local_dst));
+}
 
 static void inject_key(int fd, uint16_t code, int32_t value) {
     struct input_event ev[2];
@@ -68,14 +80,7 @@ static void inject_key(int fd, uint16_t code, int32_t value) {
 
     /* Also forward to local foreground app (127.0.0.1:8770) because Linux evdev_write
      * returns -EBUSY whenever an app holds EVIOCGRAB on /dev/input/event0. */
-    if (g_local_sock >= 0) {
-        struct rc_packet lp;
-        lp.magic = htonl(RC_MAGIC);
-        lp.code = htons(code);
-        lp.value = htons((uint16_t)value);
-        (void)sendto(g_local_sock, &lp, sizeof(lp), 0,
-                     (const struct sockaddr *)&g_local_dst, sizeof(g_local_dst));
-    }
+    forward_local(code, (uint16_t)value);
 }
 
 static void tap_key(int fd, uint16_t code, int count) {
@@ -201,20 +206,21 @@ int main(int argc, char **argv) {
             if (val == 1) tap_key(efd, GLASS_KEY_ALT, 2);
         } else if (code == RC_MACRO_4X_X) {
             if (val == 1) tap_key(efd, GLASS_KEY_MODE, 4);
-        } else if (code == RC_MACRO_SEEK_FWD) {
+        } else if (code == RC_MACRO_SEEK_FWD || code == RC_MACRO_SEEK_BACK) {
             if (is_player_running()) {
-                if (val == 1 || val == 2) player_seek_combo(efd, 1);
+                if (val == 1 || val == 2) forward_local(code, val);
             } else if (val <= 2) {
-                inject_key(efd, GLASS_KEY_DOWN, (int32_t)val);
+                inject_key(efd, (code == RC_MACRO_SEEK_FWD) ? GLASS_KEY_DOWN : GLASS_KEY_UP, (int32_t)val);
             }
-        } else if (code == RC_MACRO_SEEK_BACK) {
+        } else if (code == RC_DPAD_UP || code == RC_DPAD_DOWN) {
             if (is_player_running()) {
-                if (val == 1 || val == 2) player_seek_combo(efd, 0);
+                if (val == 1 || val == 2) forward_local(code, val);
             } else if (val <= 2) {
-                inject_key(efd, GLASS_KEY_UP, (int32_t)val);
+                inject_key(efd, (code == RC_DPAD_UP) ? GLASS_KEY_UP : GLASS_KEY_DOWN, (int32_t)val);
             }
         } else if (code == RC_CMD_SET_SEEK_STEP) {
             update_player_seek_step((int)val);
+            forward_local(RC_CMD_SET_SEEK_STEP, val);
         } else if (code == GLASS_KEY_UP || code == GLASS_KEY_DOWN ||
                    code == GLASS_KEY_MODE || code == GLASS_KEY_ALT) {
             if (val <= 2) inject_key(efd, code, (int32_t)val);

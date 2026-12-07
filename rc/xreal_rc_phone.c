@@ -34,6 +34,8 @@ enum {
     RC_MACRO_4X_X   = 0xFF02,
     RC_MACRO_SEEK_FWD  = 0xFF03,
     RC_MACRO_SEEK_BACK = 0xFF04,
+    RC_DPAD_UP         = 0xFF05,
+    RC_DPAD_DOWN       = 0xFF06,
 };
 
 struct rc_packet {
@@ -66,17 +68,22 @@ static int contains_ci(const char *haystack, const char *needle) {
 
 static uint16_t map_rc_key(uint16_t code) {
     switch (code) {
-        /* Up / Vol+ / PgUp -> Glasses "+" (UP) */
-        case KEY_UP:
+        /* Volume +/- -> Glasses "+" / "-" (always Volume in player, Up/Down in menus) */
         case KEY_VOLUMEUP:
-        case KEY_PAGEUP:
             return GLASS_KEY_UP;
 
-        /* Down / Vol- / PgDn -> Glasses "-" (DOWN) */
-        case KEY_DOWN:
         case KEY_VOLUMEDOWN:
-        case KEY_PAGEDOWN:
             return GLASS_KEY_DOWN;
+
+        /* D-pad Up / PgUp -> ±1 min seek in player, cursor Up in menus */
+        case KEY_UP:
+        case KEY_PAGEUP:
+            return RC_DPAD_UP;
+
+        /* D-pad Down / PgDn -> -1 min seek in player, cursor Down in menus */
+        case KEY_DOWN:
+        case KEY_PAGEDOWN:
+            return RC_DPAD_DOWN;
 
         /* Right / FastForward / Next -> Seek forward in player, DOWN in menus */
         case KEY_RIGHT:
