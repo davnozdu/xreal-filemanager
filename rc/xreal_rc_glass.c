@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -111,6 +112,20 @@ static int is_player_running(void) {
     return found;
 }
 
+/* the shared on-screen keyboard (xreal-kbd) is open: it takes the D-pad codes as they are (rows / keys) */
+static int keyboard_open(void) { return access("/tmp/xreal_kbd.active", F_OK) == 0; }
+
+/* somebody holds the temple buttons (launcher menu, an app, a keyboard): event0 cannot be grabbed now.
+ * Home (4 x X) is only for the launcher's idle state: in a menu or an app four X taps are four OKs. */
+static int buttons_taken(void) {
+    int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return 1;
+    int busy = ioctl(fd, EVIOCGRAB, 1) != 0;
+    if (!busy) ioctl(fd, EVIOCGRAB, 0);
+    close(fd);
+    return busy;
+}
+
 static void update_player_seek_step(int sec) {
     if (sec < 1 || sec > 1200) return;
     char lines[64][128];
@@ -199,7 +214,10 @@ int main(int argc, char **argv) {
         if (code == RC_MACRO_2X_ALT) {
             if (val == 1) tap_key(efd, GLASS_KEY_ALT, 2);
         } else if (code == RC_MACRO_4X_X) {
-            if (val == 1) tap_key(efd, GLASS_KEY_MODE, 4);
+            if (val == 1 && !buttons_taken()) tap_key(efd, GLASS_KEY_MODE, 4);
+        } else if ((code == RC_MACRO_SEEK_FWD || code == RC_MACRO_SEEK_BACK ||
+                    code == RC_DPAD_UP || code == RC_DPAD_DOWN) && keyboard_open()) {
+            if (val <= 2) forward_local(code, val);
         } else if (code == RC_MACRO_SEEK_FWD || code == RC_MACRO_SEEK_BACK) {
             if (is_player_running()) {
                 if (val == 1 || val == 2) forward_local(code, val);
