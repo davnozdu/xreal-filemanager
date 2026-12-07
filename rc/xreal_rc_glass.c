@@ -5,8 +5,8 @@
  * Features:
  *   - Standard buttons: UP (+), DOWN (-), MODE (X), ALT
  *   - 1-click macros: 2x ALT (context menu), 4x X (launcher menu)
- *   - Player-aware Left/Right: when xreal_miniplay is running, injects X + (+/-)
- *     to seek forward/backward by seek_step; otherwise navigates UP/DOWN.
+ *   - Player-aware Left/Right and D-pad Up/Down: while xreal_miniplay runs they go to it over UDP
+ *     127.0.0.1:8770 (codes 0xFF03..0xFF06: seek by seek_step / by 1 min); otherwise they navigate UP/DOWN.
  *   - Live seek_step update (10s / 30s / 60s) in /usrdata/xreal_miniplay.conf. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -143,23 +143,17 @@ static void update_player_seek_step(int sec) {
     rename(tmp, PLAYER_CONF_PATH);
 }
 
-static void player_seek_combo(int fd, int forward) {
-    /* xreal_miniplay: holding X + tapping "+" or "-" seeks by seek_step seconds */
-    inject_key(fd, GLASS_KEY_MODE, 1);
-    usleep(35000);
-    inject_key(fd, forward ? GLASS_KEY_UP : GLASS_KEY_DOWN, 1);
-    usleep(35000);
-    inject_key(fd, forward ? GLASS_KEY_UP : GLASS_KEY_DOWN, 0);
-    usleep(35000);
-    inject_key(fd, GLASS_KEY_MODE, 0);
-}
-
 int main(int argc, char **argv) {
     int port = RC_PORT;
     if (argc >= 2) port = atoi(argv[1]);
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
+    /* no SA_RESTART: a signal must break the blocking recv() so the loop sees g_stop (signal() restarts it,
+     * and then "S55-rc-bridge stop" never stopped the bridge) */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     int efd = open("/dev/input/event0", O_WRONLY);
     if (efd < 0) {
