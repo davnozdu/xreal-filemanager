@@ -419,11 +419,13 @@ static int remove_recursive(const char *path) {
     return rmdir(path);
 }
 
+/* dst_dir/<name of src>; a name that is taken (the same folder too) becomes "stem (2).ext", "stem (3).ext", ...
+ * so a paste never overwrites anything */
 static int build_dst_path(const char *src, const char *dst_dir, char *dst, size_t dst_cap,
                           int allow_rename_on_same, char *err, size_t err_cap) {
     const char *name = base_name(src);
-    if (!strcmp(dst_dir, "/")) snprintf(dst, dst_cap, "/%s", name);
-    else snprintf(dst, dst_cap, "%s/%s", dst_dir, name);
+    const char *dir = strcmp(dst_dir, "/") ? dst_dir : "";
+    snprintf(dst, dst_cap, "%s/%s", dir, name);
 
     /* Prevent copying/moving a directory into itself */
     size_t slen = strlen(src);
@@ -436,10 +438,19 @@ static int build_dst_path(const char *src, const char *dst_dir, char *dst, size_
             if (err && err_cap) snprintf(err, err_cap, "File is already in this folder");
             return -1;
         }
-        /* For copy in same directory: append _copy */
-        snprintf(dst, dst_cap, "%s/%s_copy", strcmp(dst_dir, "/") ? dst_dir : "", name);
     }
-    return 0;
+    struct stat st;
+    if (lstat(dst, &st) != 0) return 0;
+    int is_dir = lstat(src, &st) == 0 && S_ISDIR(st.st_mode);
+    const char *dot = is_dir ? NULL : strrchr(name, '.');
+    if (dot == name) dot = NULL;                       /* ".hidden" has no extension */
+    int stem = dot ? (int)(dot - name) : (int)strlen(name);
+    for (int n = 2; n < 1000; n++) {
+        snprintf(dst, dst_cap, "%s/%.*s (%d)%s", dir, stem, name, n, dot ? dot : "");
+        if (lstat(dst, &st) != 0) return 0;
+    }
+    if (err && err_cap) snprintf(err, err_cap, "Too many copies of %s", name);
+    return -1;
 }
 
 int fs_copy(const char *src, const char *dst_dir, char *err, size_t err_cap) {

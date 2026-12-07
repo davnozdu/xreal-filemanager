@@ -32,6 +32,8 @@
 #define PID_FILE     "/tmp/xreal_filemanager.pid"
 #define LOG_FILE     "/tmp/xreal_filemanager.log"
 #define PLAYER_LOG   "/tmp/xreal_fm_player.log"
+/* the folder (and the item under the cursor) the file manager was last in: it opens there next time */
+#define LAST_FILE    "/usrdata/opt/var/filemanager_last.txt"
 
 enum {
     ALT_DOUBLE_MS = 380,
@@ -223,6 +225,9 @@ static int alt_hold_fired = 0;
 static int alt_taps = 0;
 static int64_t alt_deadline = 0;
 static int64_t last_key_at = 0;
+/* X gives OK on release, but only for a press we saw: the X that opened us (launcher menu) or closed the player
+ * is released here, and that release alone must not open the item under the cursor */
+static int mode_pressed = 0;
 
 static void reset_input_state(void) {
     pending_count = 0;
@@ -230,6 +235,7 @@ static void reset_input_state(void) {
     alt_hold_fired = 0;
     alt_taps = 0;
     alt_deadline = 0;
+    mode_pressed = 0;
     last_key_at = now_ms();
     struct input_event ev;
     while (g_kfd >= 0 && read(g_kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
@@ -258,7 +264,11 @@ static void handle_raw_key(uint16_t code, int32_t value) {
         return;
     }
     if (code == KEY_CODE_MODE) {
-        if (value == 0 && pending_count < 16) pending[pending_count++] = EV_OK;
+        if (value == 1) mode_pressed = 1;
+        else if (value == 0 && mode_pressed) {
+            mode_pressed = 0;
+            if (pending_count < 16) pending[pending_count++] = EV_OK;
+        }
         return;
     }
     if (code == KEY_CODE_UP && (value == 1 || value == 2)) {
@@ -525,7 +535,51 @@ static void refresh_nfs_status(struct ui_state *st) {
     st->nfs_mounted = nfs_is_mounted(st->nfs_cfg.mountpoint);
 }
 
-static void load_dir(struct ui_state *st, const char *dir, const char *select_name) {
+static const char *cursor_name(const struct ui_state *st) {
+    return (st->list.count > 0 && st->cursor >= 0 && st->cursor < st->list.count) ? st->list.items[st->cursor].name : NULL;
+}
+
+/* LAST_FILE: line 1 = folder, line 2 = the item under the cursor */
+static void last_save(const struct ui_state *st, int with_cursor) {
+    static char saved_dir[1024];
+    if (!st->cwd[0] || (!with_cursor && !strcmp(st->cwd, saved_dir))) return;
+    const char *sel = (st->list.count > 0 && st->cursor >= 0 && st->cursor < st->list.count &&
+                       !st->list.items[st->cursor].is_parent) ? st->list.items[st->cursor].name : "";
+    static char saved[1024 + 256 + 2];
+    char now[sizeof saved];
+    snprintf(now, sizeof now, "%s\n%s\n", st->cwd, sel);
+    if (!strcmp(now, saved)) return;
+    FILE *f = fopen(LAST_FILE ".tmp", "w");
+    if (!f) return;
+    fputs(now, f);
+    if (fclose(f) == 0 && rename(LAST_FILE ".tmp", LAST_FILE) == 0) {
+        snprintf(saved, sizeof saved, "%s", now);
+        snprintf(saved_dir, sizeof saved_dir, "%s", st->cwd);
+    }
+}
+
+static int last_load(char *dir, size_t dcap, char *name, size_t ncap) {
+    dir[0] = name[0] = '\0';
+    FILE *f = fopen(LAST_FILE, "r");
+    if (!f) return 0;
+    if (fgets(dir, (int)dcap, f)) dir[strcspn(dir, "\r\n")] = '\0';
+    if (fgets(name, (int)ncap, f)) name[strcspn(name, "\r\n")] = '\0';
+    fclose(f);
+    return dir[0] == '/';
+}
+
+static int is_under(const char *path, const char *root) {
+    size_t n = strlen(root);
+    while (n > 1 && root[n - 1] == '/') n--;
+    return n && !strncmp(path, root, n) && (path[n] == '\0' || path[n] == '/');
+}
+
+static void load_dir(struct ui_state *st, const char *dir_in, const char *select_name) {
+    /* callers pass st->cwd itself (re-read after sort / delete / paste): copy before cwd is overwritten */
+    char dir[sizeof st->cwd], sel[256] = "";
+    snprintf(dir, sizeof dir, "%s", dir_in);
+    if (select_name) snprintf(sel, sizeof sel, "%s", select_name);
+    select_name = sel;
     if (st->cwd[0] && g_osd.enabled > 0) {
         ui_draw_browser(&g_osd, st);
         ui_draw_overlay(&g_osd, "Loading Folder...", dir, 0);
@@ -742,14 +796,14 @@ static void run_settings(struct ui_state *st) {
             if (cursor == 0) {
                 st->settings.sort = (enum sort_mode)((st->settings.sort + 1) % SORT_MODE_COUNT);
                 fm_settings_save(g_fm_conf, &st->settings);
-                load_dir(st, st->cwd, NULL);
+                load_dir(st, st->cwd, cursor_name(st));
             } else if (cursor == 1) {
                 st->settings.remember_pos = !st->settings.remember_pos;
                 fm_settings_save(g_fm_conf, &st->settings);
             } else if (cursor == 2) {
                 st->settings.show_hidden = !st->settings.show_hidden;
                 fm_settings_save(g_fm_conf, &st->settings);
-                load_dir(st, st->cwd, NULL);
+                load_dir(st, st->cwd, cursor_name(st));
             } else if (cursor == 3) {
                 refresh_nfs_status(st);
                 char err[256] = "";
@@ -993,10 +1047,17 @@ int main(int argc, char **argv) {
     /* Never auto-mount: only read config & check whether already mounted. */
     refresh_nfs_status(&st);
 
+    /* open where we were last time; a network share that is not mounted now (we never auto-mount) would only
+     * show its empty mountpoint, so then (or if the folder is gone) start in the configured start folder */
     struct stat dst;
-    const char *start = (stat(st.settings.start_dir, &dst) == 0 && S_ISDIR(dst.st_mode))
-                        ? st.settings.start_dir : "/";
-    load_dir(&st, start, NULL);
+    char last_dir[1024], last_name[256];
+    if (last_load(last_dir, sizeof last_dir, last_name, sizeof last_name) &&
+        !(st.nfs_cfg.mountpoint[0] && is_under(last_dir, st.nfs_cfg.mountpoint) && !st.nfs_mounted) &&
+        stat(last_dir, &dst) == 0 && S_ISDIR(dst.st_mode))
+        load_dir(&st, last_dir, last_name);
+    if (!st.cwd[0] && stat(st.settings.start_dir, &dst) == 0 && S_ISDIR(dst.st_mode))
+        load_dir(&st, st.settings.start_dir, NULL);
+    if (!st.cwd[0]) load_dir(&st, "/", NULL);
     reset_input_state();
 
     fm_log("started in %s (sort=%d, mounted=%d)", st.cwd, (int)st.settings.sort, st.nfs_mounted);
@@ -1015,6 +1076,7 @@ int main(int argc, char **argv) {
             ui_draw_browser(&g_osd, &st);
             osd_present(&g_osd);
             dirty = 0;
+            last_save(&st, 0);   /* a new folder: at once; the cursor: before the player and on exit */
         }
 
         int ev = next_event(overflow > 0 ? 90 : 500);
@@ -1135,6 +1197,7 @@ int main(int argc, char **argv) {
                     int ok = probe_video_file(sel.path, &pr);
                     if (ok) {
                         fm_log("probe OK (%s %dx%d): %s", pr.codec, pr.width, pr.height, sel.path);
+                        last_save(&st, 1);
                         launch_player(&st, sel.path);
                     } else {
                         fm_log("probe REJECT (%s): %s", pr.reason, sel.path);
@@ -1147,6 +1210,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    last_save(&st, 1);
     fs_list_free(&st.list);
     fm_log("exiting to launcher");
     /* Wait until temple buttons are released so the launcher menu does not receive

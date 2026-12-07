@@ -101,6 +101,23 @@ static void test_fs_sort_and_copy_move(const char *tmp) {
     assert(fs_delete(moved, err, sizeof(err)) == 0);
     assert(stat(moved, &st) != 0);
 
+    /* A taken name is never overwritten: "stem (2).ext", the extension kept (also for a copy in place) */
+    char p2[512], p3[512];
+    assert(fs_copy(f2, sub, err, sizeof(err)) == 0);            /* subdir/new.txt exists */
+    snprintf(p2, sizeof(p2), "%s/new (2).txt", sub);
+    assert(stat(p2, &st) == 0 && st.st_size == 6);
+    assert(stat(copied, &st) == 0 && st.st_size == 6);
+    assert(fs_copy(f2, dir, err, sizeof(err)) == 0);            /* the same folder */
+    snprintf(p3, sizeof(p3), "%s/new (2).txt", dir);
+    assert(stat(p3, &st) == 0 && st.st_size == 6);
+    write_dummy(f1, "zz", 1000000);                              /* a new old.txt, then a move onto */
+    assert(fs_copy(f3, sub, err, sizeof(err)) == 0);            /* subdir/mid.txt */
+    assert(fs_move(f3, sub, err, sizeof(err)) == 0);            /* -> subdir/mid (2).txt, not over it */
+    snprintf(p3, sizeof(p3), "%s/mid (2).txt", sub);
+    assert(stat(p3, &st) == 0 && st.st_size == 3);
+    snprintf(p3, sizeof(p3), "%s/mid.txt", sub);
+    assert(stat(p3, &st) == 0 && st.st_size == 3);
+
     printf("[PASS] test_fs_sort_and_copy_move\n");
 }
 
