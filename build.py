@@ -28,7 +28,7 @@ APP_SOURCES = [
     SRC / 'probe.c',
     SRC / 'osd.c',
     SRC / 'keys.c',
-    SRC / 'kbd.c',
+    ROOT / 'third_party' / 'xreal-kbd' / 'kbd.c',   # the shared keyboard (git submodule davnozdu/xreal-kbd)
 ]
 
 SMB2_SOURCES = [
@@ -64,7 +64,7 @@ def build_device(output: Path):
         for s in APP_SOURCES:
             obj = td / f'app_{s.stem}.o'
             objs.append(obj)
-            jobs.append((s, obj, ['-Wall', '-Wextra', '-Werror', f'-I{SRC}', *inc_smb]))
+            jobs.append((s, obj, ['-Wall', '-Wextra', '-Werror', f'-I{SRC}', f'-I{ROOT}/third_party/xreal-kbd', *inc_smb]))
         for name in SMB2_SOURCES:
             s = SMB2 / 'lib' / name
             obj = td / f'smb_{s.stem}.o'
