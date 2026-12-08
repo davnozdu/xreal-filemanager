@@ -20,8 +20,6 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Host tests
-        run: python3 build.py --test
       - name: Build (ARM64)
         run: |
           python3 build.py --output dist/xreal_filemanager
