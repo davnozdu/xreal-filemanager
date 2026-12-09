@@ -8,6 +8,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,8 +160,8 @@ static void add_subnet_candidates(char ips[][64], int *ip_count, int max_ips, co
         if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
         if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
         uint32_t addr = ntohl(((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr);
-        /* Skip 169.254.x.x USB link-local if a real LAN interface exists */
-        if ((addr >> 16) == 0xa9fe) continue;
+        /* Skip 169.254.x.x USB link-local and the USB tunnel's xtun0 (198.18.0.0/15) */
+        if ((addr >> 16) == 0xa9fe || (addr >> 17) == (0xc612u >> 1)) continue;
         chosen_prefix = addr & 0xffffff00u;
         self_ip = addr;
         break;
@@ -174,7 +175,22 @@ static void add_subnet_candidates(char ips[][64], int *ip_count, int max_ips, co
             chosen_prefix = ntohl(ia.s_addr) & 0xffffff00u;
         }
     }
+    /* USB tunnel: the phone tells its own network (/tmp/xbulk.lan "192.168.0.143/24") */
+    uint32_t phone_prefix = 0;
+    FILE *lf = fopen("/tmp/xbulk.lan", "r");
+    if (lf) {
+        char line[64] = "";
+        if (fgets(line, sizeof(line), lf)) {
+            char *slash = strchr(line, '/');
+            if (slash) *slash = '\0';
+            struct in_addr ia;
+            if (inet_pton(AF_INET, line, &ia) == 1) phone_prefix = ntohl(ia.s_addr) & 0xffffff00u;
+        }
+        fclose(lf);
+    }
+    if (!chosen_prefix) chosen_prefix = phone_prefix;
     if (!chosen_prefix) return;
+    if (phone_prefix == chosen_prefix) phone_prefix = 0;
 
     for (uint32_t host = 1; host <= 254 && *ip_count < max_ips; host++) {
         uint32_t ipn = chosen_prefix | host;
@@ -187,6 +203,11 @@ static void add_subnet_candidates(char ips[][64], int *ip_count, int max_ips, co
             if (strcmp(ips[k], ip) == 0) { exists = 1; break; }
         }
         if (!exists) snprintf(ips[(*ip_count)++], 64, "%s", ip);
+        /* a second network (the phone's), interleaved */
+        if (phone_prefix && *ip_count < max_ips) {
+            ia.s_addr = htonl(phone_prefix | host);
+            if (inet_ntop(AF_INET, &ia, ip, sizeof(ip))) snprintf(ips[(*ip_count)++], 64, "%s", ip);
+        }
     }
 }
 
@@ -257,23 +278,74 @@ static void probe_port_batch(char ips[][64], int start, int end, uint16_t port,
     }
 }
 
+/* Over the USB tunnel a non-blocking connect is "connected" at once (the phone answers
+ * later), so a scan needs the real result: a blocking connect with a 2 s timeout per
+ * address, 64 at a time. */
+struct probe_job { const char *ip; uint16_t port; int ok; };
+
+static void *probe_one(void *arg) {
+    struct probe_job *j = arg;
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return NULL;
+    struct timeval tv = {2, 0};
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(j->port)};
+    if (inet_pton(AF_INET, j->ip, &sa.sin_addr) == 1 && connect(s, (struct sockaddr *)&sa, sizeof(sa)) == 0)
+        j->ok = 1;
+    close(s);
+    return NULL;
+}
+
+static void probe_blocking_batch(char ips[][64], int start, int end,
+                                 struct net_server *out, int *out_count, int max_out) {
+    struct probe_job jobs[128];
+    pthread_t th[128];
+    int started[128] = {0};
+    int n = 0;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 64 * 1024);
+    for (int i = start; i < end && n < 128; i++) {
+        for (int p = 0; p < 2; p++, n++) {
+            jobs[n] = (struct probe_job){.ip = ips[i], .port = p ? 2049 : 445};
+            started[n] = pthread_create(&th[n], &at, probe_one, &jobs[n]) == 0;
+        }
+    }
+    pthread_attr_destroy(&at);
+    for (int k = 0; k < n; k++) {
+        if (!started[k]) continue;
+        pthread_join(th[k], NULL);
+        if (!jobs[k].ok) continue;
+        int slot = find_or_add_server(out, out_count, max_out, jobs[k].ip);
+        if (slot >= 0) {
+            if (jobs[k].port == 445) out[slot].has_smb = 1;
+            if (jobs[k].port == 2049) out[slot].has_nfs = 1;
+        }
+    }
+}
+
 int discover_servers(const char *extra_ip, struct net_server *out, int max_out) {
-    char (*ips)[64] = calloc(270, 64);
+    char (*ips)[64] = calloc(520, 64);
     if (!ips) return 0;
     int ip_count = 0;
 
     /* 1. mDNS + NetBIOS UDP broadcast discovery */
-    collect_broadcast_candidates(ips, &ip_count, 270);
+    collect_broadcast_candidates(ips, &ip_count, 520);
 
     /* 2. Add local /24 subnet + configured server IP */
-    add_subnet_candidates(ips, &ip_count, 270, extra_ip);
+    add_subnet_candidates(ips, &ip_count, 520, extra_ip);
 
     /* 3. Fast parallel TCP probe on port 445 (SMB) and 2049 (NFS) */
     int out_count = 0;
+    int tunnel = access("/tmp/xbulk.app", F_OK) == 0;
     for (int i = 0; i < ip_count; i += 64) {
         int end = i + 64 < ip_count ? i + 64 : ip_count;
-        probe_port_batch(ips, i, end, 445, out, &out_count, max_out);
-        probe_port_batch(ips, i, end, 2049, out, &out_count, max_out);
+        if (tunnel) {
+            probe_blocking_batch(ips, i, end, out, &out_count, max_out);
+        } else {
+            probe_port_batch(ips, i, end, 445, out, &out_count, max_out);
+            probe_port_batch(ips, i, end, 2049, out, &out_count, max_out);
+        }
     }
 
     free(ips);

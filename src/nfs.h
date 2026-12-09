@@ -31,6 +31,9 @@ int nfs_save_config(const char *conf_path, const struct nfs_config *cfg);
 /* Returns 1 if mountpoint is currently mounted (from /proc/mounts), 0 otherwise. */
 int nfs_is_mounted(const char *mountpoint);
 
+/* File system type at mountpoint ("nfs4", "cifs", "fuse..."), "" if not mounted. */
+const char *nfs_mount_type(const char *mountpoint);
+
 /* Manually mount the configured NFS volume. Never called automatically.
  * Returns 0 on success, -1 on error (with human-readable reason in err). */
 int nfs_mount(const struct nfs_config *cfg, char *err, size_t err_cap);

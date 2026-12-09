@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 /* Classic FAR Manager palette & layout (1920x1080 safe margins) */
 enum {
@@ -409,8 +410,12 @@ void ui_draw_settings(struct osd *d, const struct ui_state *st, int cursor) {
     if (st->nfs_cfg.loaded) {
         char l1[256], l2[256], l3[256], l4[256];
         snprintf(l1, sizeof(l1), "Server: %s   Share: %s", st->nfs_cfg.server, st->nfs_cfg.export_path);
+        const char *mt = st->nfs_mounted ? nfs_mount_type(st->nfs_cfg.mountpoint) : "";
         snprintf(l2, sizeof(l2), "Protocol: %s   Mountpoint: %s",
-                 nfs_is_smb(&st->nfs_cfg) ? "SMB2/3 (FUSE)" : st->nfs_cfg.proto,
+                 !nfs_is_smb(&st->nfs_cfg) ? "NFS (kernel)" :
+                 !strcmp(mt, "cifs") ? "SMB2/3 (kernel cifs)" :
+                 !strncmp(mt, "fuse", 4) ? "SMB2/3 (FUSE)" :
+                 !strcasecmp(st->nfs_cfg.proto, "smb-fuse") ? "SMB2/3 (FUSE)" : "SMB2/3 (kernel, FUSE fallback)",
                  st->nfs_cfg.mountpoint);
         snprintf(l3, sizeof(l3), "Status: %s", st->nfs_mounted ? "MOUNTED" : "NOT MOUNTED");
         if (nfs_is_smb(&st->nfs_cfg)) {
