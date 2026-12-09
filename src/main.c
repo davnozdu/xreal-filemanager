@@ -585,7 +585,7 @@ static void run_connection_editor(struct ui_state *st) {
     for (;;) {
         char l0[128], l1[160], l2[160], l3[160], l4[160];
         snprintf(l0, sizeof(l0), "Protocol: %s (press X to toggle SMB / NFS)",
-                 nfs_is_smb(&st->nfs_cfg) ? "SMB (SMB2/3 FUSE)" : "NFS (Kernel)");
+                 nfs_is_smb(&st->nfs_cfg) ? "SMB (SMB2/3, kernel cifs or FUSE)" : "NFS (Kernel)");
         snprintf(l1, sizeof(l1), "Server IP: %s", st->nfs_cfg.server[0] ? st->nfs_cfg.server : "(empty)");
         snprintf(l2, sizeof(l2), "Share / Export: %s", st->nfs_cfg.export_path[0] ? st->nfs_cfg.export_path : "(empty)");
         snprintf(l3, sizeof(l3), "Username: %s", st->nfs_cfg.user[0] ? st->nfs_cfg.user : "(Guest)");

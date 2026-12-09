@@ -13,11 +13,15 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
 
 int nfs_is_smb(const struct nfs_config *cfg) {
     if (!cfg) return 0;
     return !strcasecmp(cfg->proto, "smb") || !strcasecmp(cfg->proto, "smb2") ||
-           !strcasecmp(cfg->proto, "smb3") || !strcasecmp(cfg->proto, "cifs");
+           !strcasecmp(cfg->proto, "smb3") || !strcasecmp(cfg->proto, "cifs") ||
+           !strcasecmp(cfg->proto, "smb-fuse");
 }
 
 static void trim_inplace(char *s) {
@@ -128,6 +132,25 @@ int nfs_save_config(const char *conf_path, const struct nfs_config *cfg) {
     fclose(f);
     chmod(tmp, 0600);
     return rename(tmp, conf_path);
+}
+
+/* file system type of a mounted mountpoint ("nfs4", "cifs", "fuse.smb2"...), "" if none */
+const char *nfs_mount_type(const char *mountpoint) {
+    static char type[64];
+    type[0] = '\0';
+    if (!mountpoint || !mountpoint[0]) return type;
+    char target[512];
+    snprintf(target, sizeof(target), "%s", mountpoint);
+    size_t tlen = strlen(target);
+    while (tlen > 1 && target[tlen - 1] == '/') target[--tlen] = '\0';
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return type;
+    char line[1024], dev[256], mp[512], fstype[64];
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "%255s %511s %63s", dev, mp, fstype) == 3 && !strcmp(mp, target))
+            snprintf(type, sizeof(type), "%s", fstype);
+    fclose(f);
+    return type;
 }
 
 int nfs_is_mounted(const char *mountpoint) {
@@ -305,6 +328,81 @@ static int do_mount_once(const struct nfs_config *cfg, int include_sec, char *er
     return run_cmd_timeout(argv, 12, err, err_cap);
 }
 
+/* ---- SMB through the kernel's cifs.ko (/usrdata/kmods): faster and lighter than FUSE.
+ * Loaded on demand with the modules' own ABI check; never when the module loader is
+ * disabled (/usrdata/kmods/disable). Any failure falls back to the FUSE client. */
+#define KMODS "/usrdata/kmods"
+
+static int cifs_available(void) {
+    FILE *f = fopen("/proc/filesystems", "r");
+    if (f) {
+        char line[128];
+        int have = 0;
+        while (fgets(line, sizeof(line), f)) if (strstr(line, "\tcifs")) have = 1;
+        fclose(f);
+        if (have) return 1;
+    }
+    if (access(KMODS "/disable", F_OK) == 0 || access(KMODS "/cifs.ko", R_OK) != 0 ||
+        access(KMODS "/kmod.sh", X_OK) != 0)
+        return 0;
+    char *check[] = {"/bin/sh", "-c", "KM=" KMODS " " KMODS "/kmod.sh check && KM=" KMODS " " KMODS "/kmod.sh load cifs",
+                     NULL};
+    char e[128] = "";
+    return run_cmd_timeout(check, 20, e, sizeof(e)) == 0;
+}
+
+static int cifs_kernel_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
+    /* the kernel cannot resolve names (no DNS upcall): give it the address */
+    char ip[64] = "";
+    struct in_addr ia;
+    if (inet_pton(AF_INET, cfg->server, &ia) == 1) {
+        snprintf(ip, sizeof(ip), "%s", cfg->server);
+    } else {
+        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res = NULL;
+        if (getaddrinfo(cfg->server, "445", &hints, &res) != 0 || !res) {
+            if (err && err_cap) snprintf(err, err_cap, "cannot resolve %s", cfg->server);
+            return -1;
+        }
+        inet_ntop(AF_INET, &((struct sockaddr_in *)res->ai_addr)->sin_addr, ip, sizeof(ip));
+        freeaddrinfo(res);
+    }
+    char source[800], opts[1024] = "", piece[256];
+    snprintf(source, sizeof(source), "//%s/%s", cfg->server,
+             cfg->export_path[0] == '/' ? cfg->export_path + 1 : cfg->export_path);
+    snprintf(piece, sizeof(piece), "vers=%s", cfg->version[0] && strchr(cfg->version, '.') ? cfg->version : "3.0");
+    append_opt(opts, sizeof(opts), piece);
+    snprintf(piece, sizeof(piece), "ip=%s", ip);
+    append_opt(opts, sizeof(opts), piece);
+    append_opt(opts, sizeof(opts), "iocharset=utf8,file_mode=0644,dir_mode=0755,cache=loose,rsize=65536,wsize=65536,"
+                                   "echo_interval=10,actimeo=10");
+    snprintf(piece, sizeof(piece), "uid=%s,gid=%s", cfg->uid[0] ? cfg->uid : "0", cfg->gid[0] ? cfg->gid : "0");
+    append_opt(opts, sizeof(opts), piece);
+    if (cfg->user[0]) {
+        snprintf(piece, sizeof(piece), "username=%s", cfg->user);
+        append_opt(opts, sizeof(opts), piece);
+        if (cfg->domain[0]) {
+            snprintf(piece, sizeof(piece), "domain=%s", cfg->domain);
+            append_opt(opts, sizeof(opts), piece);
+        }
+    } else {
+        append_opt(opts, sizeof(opts), "guest");
+    }
+    if (cfg->user[0] && cfg->password[0]) {
+        /* busybox mount hands the options to the kernel as is; a comma is doubled */
+        char pw[300];
+        size_t k = 0;
+        for (const char *c = cfg->password; *c && k + 2 < sizeof(pw); c++) {
+            pw[k++] = *c;
+            if (*c == ',') pw[k++] = ',';
+        }
+        pw[k] = '\0';
+        snprintf(piece, sizeof(piece), "password=%s", pw);
+        append_opt(opts, sizeof(opts), piece);
+    }
+    char *argv[] = {"mount", "-t", "cifs", "-o", opts, source, (char *)cfg->mountpoint, NULL};
+    return run_cmd_timeout(argv, 15, err, err_cap);
+}
+
 int nfs_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
     if (!cfg || !cfg->loaded) {
         if (err && err_cap) snprintf(err, err_cap, "Network config not loaded");
@@ -318,6 +416,12 @@ int nfs_mount(const struct nfs_config *cfg, char *err, size_t err_cap) {
         return -1;
     }
     if (nfs_is_smb(cfg)) {
+        /* PROTO=smb-fuse keeps the FUSE client */
+        if (strcasecmp(cfg->proto, "smb-fuse") && cifs_available()) {
+            char kerr[256] = "";
+            if (cifs_kernel_mount(cfg, kerr, sizeof(kerr)) == 0) return 0;
+            fprintf(stderr, "[smb] kernel cifs: %s - FUSE client instead\n", kerr);
+        }
         return smb_fuse_mount(cfg, err, err_cap);
     }
     if (do_mount_once(cfg, 1, err, err_cap) == 0) return 0;
