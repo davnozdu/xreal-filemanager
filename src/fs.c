@@ -499,14 +499,27 @@ static int is_under_root(const char *path, const char *root, int strict_child) {
     return p[rlen] == '/';
 }
 
+/* /media_data is the 2 GB user partition only when it is mounted; otherwise it is an
+ * empty folder on the 248 MB root file system, and writing there would fill the system */
+static int media_mounted(void) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return 0;
+    char line[512];
+    int ok = 0;
+    while (fgets(line, sizeof line, f))
+        if (strstr(line, " " DEFAULT_START_DIR " ")) { ok = 1; break; }
+    fclose(f);
+    return ok;
+}
+
 int fs_is_writable_dir(const char *dir, const char *net_mp, int net_mounted) {
-    if (is_under_root(dir, DEFAULT_START_DIR, 0)) return 1;
+    if (is_under_root(dir, DEFAULT_START_DIR, 0)) return media_mounted();
     if (net_mounted && net_mp && net_mp[0] && is_under_root(dir, net_mp, 0)) return 1;
     return 0;
 }
 
 int fs_can_modify_item(const char *path, const char *net_mp, int net_mounted) {
-    if (is_under_root(path, DEFAULT_START_DIR, 1)) return 1;
+    if (is_under_root(path, DEFAULT_START_DIR, 1)) return media_mounted();
     if (net_mounted && net_mp && net_mp[0] && is_under_root(path, net_mp, 1)) return 1;
     return 0;
 }
