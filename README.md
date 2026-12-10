@@ -1,5 +1,7 @@
 # xreal-filemanager
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Простой нативный файловый менеджер для очков **XREAL One Pro** с ручным
 монтированием томов NFS, проверкой совместимости видеофайла перед запуском
 и автоматическим открытием в штатном плеере `xreal_miniplay`.
@@ -71,3 +73,13 @@ python3 build.py --test   # юнит-тесты (NFS конфиг, сортир�
 Скопируйте `dist/xreal_filemanager` и файлы из `device/` на очки (например, через
 `tar | ssh` + `sync`) и выполните `sh install.sh`. После этого пункт **Files**
 появится в меню лаунчера.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
