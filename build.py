@@ -91,21 +91,33 @@ def build_device(output: Path):
 def run_host_tests():
     OUT.mkdir(parents=True, exist_ok=True)
     test_bin = OUT / 'test_fm'
-    cmd = [
-        'cc', '-std=gnu17', '-O2',
-        '-Wall', '-Wextra', '-Werror',
-        f'-I{SRC}',
-        str(ROOT / 'tests' / 'test_fm.c'),
-        str(SRC / 'fs.c'),
-        str(SRC / 'nfs.c'),
-        str(SRC / 'smb_fuse.c'),
-        str(SRC / 'pos.c'),
-        str(SRC / 'probe.c'),
-        '-ldl', '-lpthread',
-        '-o', str(test_bin),
-    ]
-    print(' '.join(cmd))
-    subprocess.run(cmd, check=True)
+    inc_smb = [f'-I{SMB2_CFG}', f'-I{SMB2}/include', f'-I{SMB2}/include/smb2', '-DHAVE_CONFIG_H', '-D_U_=']
+    with tempfile.TemporaryDirectory() as td:
+        # smb_fuse.c needs the bundled libsmb2, as in the device build
+        smb_objs = []
+        for name in SMB2_SOURCES:
+            s = SMB2 / 'lib' / name
+            obj = Path(td) / f'smb_{s.stem}.o'
+            subprocess.run(['cc', '-std=gnu17', '-O2', '-w', *inc_smb, '-c', str(s), '-o', str(obj)], check=True)
+            smb_objs.append(str(obj))
+        cmd = [
+            'cc', '-std=gnu17', '-O2',
+            '-Wall', '-Wextra', '-Werror',
+            # gcc warns about the tests' path buffers; clang has no such flag
+            '-Wno-unknown-warning-option', '-Wno-format-truncation',
+            f'-I{SRC}', *inc_smb,
+            str(ROOT / 'tests' / 'test_fm.c'),
+            str(SRC / 'fs.c'),
+            str(SRC / 'nfs.c'),
+            str(SRC / 'smb_fuse.c'),
+            str(SRC / 'pos.c'),
+            str(SRC / 'probe.c'),
+            *smb_objs,
+            '-ldl', '-lpthread',
+            '-o', str(test_bin),
+        ]
+        print(' '.join(cmd))
+        subprocess.run(cmd, check=True)
     subprocess.run([str(test_bin)], check=True)
 
 
