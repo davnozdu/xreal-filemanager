@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -489,7 +490,8 @@ int fs_delete(const char *path, char *err, size_t err_cap) {
 
 static int is_under_root(const char *path, const char *root, int strict_child) {
     if (!path || !path[0] || !root || !root[0]) return 0;
-    char rpath[1024], rroot[1024];
+    /* realpath() may write up to PATH_MAX bytes into its buffer */
+    char rpath[PATH_MAX], rroot[PATH_MAX];
     const char *p = realpath(path, rpath) ? rpath : path;
     const char *r = realpath(root, rroot) ? rroot : root;
     size_t rlen = strlen(r);
