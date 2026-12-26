@@ -101,7 +101,7 @@ def run_host_tests():
             subprocess.run(['cc', '-std=gnu17', '-O2', '-w', *inc_smb, '-c', str(s), '-o', str(obj)], check=True)
             smb_objs.append(str(obj))
         cmd = [
-            'cc', '-std=gnu17', '-O2',
+            'cc', '-std=gnu17', '-O2', '-DFM_TEST',
             '-Wall', '-Wextra', '-Werror',
             # gcc warns about the tests' path buffers; clang has no such flag
             '-Wno-unknown-warning-option', '-Wno-format-truncation',

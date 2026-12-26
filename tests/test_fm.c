@@ -173,7 +173,20 @@ static void test_pos_store_80_lru(const char *tmp) {
     printf("[PASS] test_pos_store_80_lru\n");
 }
 
-static void test_system_protection(void) {
+const char *fm_test_mounts;
+static void test_system_protection(const char *tmp) {
+    char mounts[1024];
+    snprintf(mounts, sizeof mounts, "%s/mounts", tmp);
+    fm_test_mounts = mounts;
+    assert(!fs_is_writable_dir("/media_data", NULL, 0));
+    FILE *f = fopen(mounts, "w");
+    assert(f);
+    fputs("/dev/root / ext4 rw 0 0\n/dev/test /media_data_old ext4 rw 0 0\n", f);
+    fflush(f);
+    assert(!fs_can_modify_item("/media_data/a.mp4", NULL, 0));
+    fputs("/dev/test /media_data ext4 rw 0 0\n", f);
+    fclose(f);
+    assert(!fs_is_writable_dir("/media_data/../etc", NULL, 0));
     assert(fs_is_writable_dir("/", "/mnt/nfs", 1) == 0);
     assert(fs_is_writable_dir("/etc", "/mnt/nfs", 1) == 0);
     assert(fs_is_writable_dir("/usrdata/opt", "/mnt/nfs", 1) == 0);
@@ -200,7 +213,7 @@ int main(void) {
     test_fs_sort_and_copy_move(tmp);
     test_probe_rejects_text(tmp);
     test_pos_store_80_lru(tmp);
-    test_system_protection();
+    test_system_protection(tmp);
 
     printf("ALL TESTS PASSED\n");
     return 0;

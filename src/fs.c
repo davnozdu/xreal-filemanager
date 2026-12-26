@@ -490,6 +490,8 @@ int fs_delete(const char *path, char *err, size_t err_cap) {
 
 static int is_under_root(const char *path, const char *root, int strict_child) {
     if (!path || !path[0] || !root || !root[0]) return 0;
+    /* Reject unresolved parent components even when realpath fails. */
+    if (strstr(path, "/../") || (strlen(path) >= 3 && !strcmp(path + strlen(path) - 3, "/.."))) return 0;
     /* realpath() may write up to PATH_MAX bytes into its buffer */
     char rpath[PATH_MAX], rroot[PATH_MAX];
     const char *p = realpath(path, rpath) ? rpath : path;
@@ -501,15 +503,27 @@ static int is_under_root(const char *path, const char *root, int strict_child) {
     return p[rlen] == '/';
 }
 
-/* /media_data is the 2 GB user partition only when it is mounted; otherwise it is an
- * empty folder on the 248 MB root file system, and writing there would fill the system */
+/* Without the media mount this directory lives on the small system partition. */
+#ifdef FM_TEST
+extern const char *fm_test_mounts;
+#define FM_MOUNTS fm_test_mounts
+#else
+#define FM_MOUNTS "/proc/mounts"
+#endif
 static int media_mounted(void) {
-    FILE *f = fopen("/proc/mounts", "r");
+    FILE *f = fopen(FM_MOUNTS, "r");
     if (!f) return 0;
-    char line[512];
+    char *line = NULL;
+    size_t cap = 0;
     int ok = 0;
-    while (fgets(line, sizeof line, f))
-        if (strstr(line, " " DEFAULT_START_DIR " ")) { ok = 1; break; }
+    while (getline(&line, &cap, f) >= 0) {
+        char *mount = strchr(line, ' ');
+        if (mount && !strncmp(mount, " " DEFAULT_START_DIR " ", sizeof(" " DEFAULT_START_DIR " ") - 1)) {
+            ok = 1;
+            break;
+        }
+    }
+    free(line);
     fclose(f);
     return ok;
 }
